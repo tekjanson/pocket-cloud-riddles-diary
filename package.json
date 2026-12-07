@@ -1,0 +1,17 @@
+{
+  "name": "riddles-diary",
+  "version": "1.0.4",
+  "private": false,
+  "description": "Universal e-ink stylus overlay & two-stage Paper AI pipeline",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/verify.test.js"
+  },
+  "dependencies": {},
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tekjanson/pocket-cloud-riddles-diary.git"
+  }
+}

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#050811" />
+  <title>Riddle's Diary · Pocket Cloud</title>
+  <link rel="stylesheet" href="./shared-ui/tokens.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-brand">
+      <span class="app-badge">RD</span>
+      <div>
+        <h1>Riddle's Diary</h1>
+        <p class="app-sub">Living parchment chat, 3-tier SQLite memory &amp; async workload approval</p>
+      </div>
+    </div>
+    <div class="bar-actions">
+      <span id="latencyPill" class="pc-pill">TTFT: —</span>
+      <span id="statusLine" class="pc-pill">Connecting&hellip;</span>
+      <a class="pc-btn" href="/">Pocket Cloud &nearr;</a>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <section class="pc-card toolbar-card" aria-label="Notebook and Page Controls">
+      <div class="toolbar-row">
+        <div class="field">
+          <label for="notebookSelect">Book</label>
+          <select id="notebookSelect"></select>
+        </div>
+        <button id="newBookBtn" class="pc-btn" type="button">+ Book</button>
+
+        <div class="page-nav">
+          <button id="prevPageBtn" class="pc-btn" type="button" aria-label="Previous Page">&lsaquo;</button>
+          <span id="pageIndicator" class="page-pill">Page 1 / 1</span>
+          <button id="nextPageBtn" class="pc-btn" type="button" aria-label="Next Page">&rsaquo;</button>
+          <button id="newPageBtn" class="pc-btn" type="button">+ Page</button>
+        </div>
+
+        <div class="field">
+          <label for="themeSelect">Parchment</label>
+          <select id="themeSelect">
+            <option value="parchment">Aged Parchment</option>
+            <option value="aged_gold">Deep Gold</option>
+            <option value="ivory">Classic Ivory</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="simPersona">Persona</label>
+          <select id="simPersona">
+            <option value="diary">Riddle's Diary</option>
+            <option value="architect">Systems Architect</option>
+            <option value="cluster">Cluster Ops</option>
+            <option value="socratic">Socratic Partner</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <div class="rd-grid">
+      <section class="pc-card app-card">
+        <div class="section-head">
+          <h2 id="sheetTitle">Riddle's Diary · Page 1</h2>
+          <div class="btn-row">
+            <button id="clearCanvasBtn" class="pc-btn" type="button">Clear Page</button>
+            <button id="savePageBtn" class="pc-btn" type="button">Save Strokes</button>
+            <button id="respondBtn" class="pc-btn primary" type="button">Write to Diary</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="simKind">Surface</label>
+            <select id="simKind">
+              <option value="diary">Diary Parchment</option>
+              <option value="web">Website Overlay (URL)</option>
+              <option value="pdf">PDF / eBook Overlay</option>
+              <option value="boox_note">Boox Note</option>
+            </select>
+          </div>
+          <div class="field grow">
+            <label for="simTarget">URL or Document Path</label>
+            <input id="simTarget" type="text" value="" placeholder="Blank parchment or surface URL / path" />
+          </div>
+        </div>
+
+        <div id="parchmentFrame" class="parchment-sheet theme-parchment">
+          <div class="parchment-header">
+            <span id="parchmentHeaderLabel" class="parchment-heading">Riddle's Diary · Page I</span>
+            <span id="parchmentThinking" class="parchment-whisper" hidden>Listening&hellip;</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="simCanvas" width="760" height="420"></canvas>
+          </div>
+          <div id="diaryConversation" class="diary-conversation">
+            <p class="parchment-muted">Write on the parchment above or type a note below — replies ink straight onto the page.</p>
+          </div>
+          <div id="waxSealArea" class="wax-seal-area"></div>
+        </div>
+
+        <form id="noteForm" class="quick-note-row">
+          <input id="quickNoteInput" type="text" aria-label="Write a note to the diary" placeholder="Or type a message straight onto the page (e.g. 'Do it' or a question)..." />
+          <button id="sendNoteBtn" class="pc-btn primary" type="submit">Send Ink</button>
+        </form>
+      </section>
+
+      <section class="pc-card app-card">
+        <div class="tab-bar" role="tablist" aria-label="Diary Inspector">
+          <button id="tabWorkloadsBtn" class="pc-btn tab-btn active" type="button">Workloads</button>
+          <button id="tabMemoryBtn" class="pc-btn tab-btn" type="button">Memory</button>
+          <button id="tabSettingsBtn" class="pc-btn tab-btn" type="button">Settings &amp; Feed</button>
+        </div>
+
+        <div id="panelWorkloads" class="inspector-panel">
+          <div class="section-head">
+            <h2>Workload Approvals &amp; Queue</h2>
+            <button id="refreshWorkloadsBtn" class="pc-btn" type="button">Refresh</button>
+          </div>
+          <div id="workloadList" class="snap-list">
+            <p class="muted">No workloads proposed yet.</p>
+          </div>
+        </div>
+
+        <div id="panelMemory" class="inspector-panel" hidden>
+          <div class="section-head">
+            <h2>3-Tier Diary Memory</h2>
+          </div>
+          <div id="rollingSummaryBox" class="summary-box">
+            <p class="muted">No rolling notebook summary yet.</p>
+          </div>
+          <div class="field-row">
+            <div class="field grow">
+              <label for="memorySearchInput">Search Memory &amp; Pages</label>
+              <input id="memorySearchInput" type="text" placeholder="Search past pages and facts..." />
+            </div>
+            <button id="memorySearchBtn" class="pc-btn" type="button">Search</button>
+          </div>
+          <form id="addMemoryForm" class="field-row">
+            <div class="field grow">
+              <label for="newMemoryInput">Pin a Memory</label>
+              <input id="newMemoryInput" type="text" placeholder="Remember a preference, hardware spec, or decision..." />
+            </div>
+            <button id="addMemoryBtn" class="pc-btn primary" type="submit">Remember</button>
+          </form>
+          <div id="memoryList" class="snap-list">
+            <p class="muted">No durable memories yet.</p>
+          </div>
+        </div>
+
+        <div id="panelSettings" class="inspector-panel" hidden>
+          <div class="section-head">
+            <h2>Pipeline Settings</h2>
+            <button id="saveCfgBtn" class="pc-btn" type="button">Save Settings</button>
+          </div>
+          <div class="cfg-grid">
+            <div class="field">
+              <label for="cfgAuto">Auto-Trigger on Pen Idle</label>
+              <select id="cfgAuto">
+                <option value="true">Enabled</option>
+                <option value="false">Manual / Gesture Only</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgIdle">Idle Delay (ms)</label>
+              <input id="cfgIdle" type="number" min="400" max="30000" step="50" value="850" />
+            </div>
+            <div class="field">
+              <label for="cfgRevealDelay">Ink Cadence (ms/word)</label>
+              <input id="cfgRevealDelay" type="number" min="50" max="800" step="10" value="110" />
+            </div>
+            <div class="field">
+              <label for="cfgFastModel">Fast Front Model</label>
+              <input id="cfgFastModel" type="text" value="gemini-4-hydrogen-low" />
+            </div>
+            <div class="field">
+              <label for="cfgHeavyModel">Heavy Worker Model</label>
+              <input id="cfgHeavyModel" type="text" value="gemini-pro-orchestrator-neon" />
+            </div>
+            <div class="field">
+              <label for="cfgPersona">Default Persona</label>
+              <select id="cfgPersona">
+                <option value="diary">Riddle's Diary</option>
+                <option value="architect">Systems Architect</option>
+                <option value="cluster">Cluster Ops</option>
+                <option value="socratic">Socratic Partner</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="section-head archive-head">
+            <h2>Recent Turns Archive</h2>
+            <button id="refreshBtn" class="pc-btn" type="button">Refresh</button>
+          </div>
+          <div id="snapshotList" class="snap-list">
+            <p class="muted">No turns recorded yet.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="./shared-ui/dom.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Riddle\'s Diary</string>
+    <string name="accessibility_label">Riddle\'s Diary Context &amp; Capture</string>
+    <string name="accessibility_desc">Captures active app URL, PDF file path, visible text, and screen image when you write with the Riddle\'s Diary stylus overlay.</string>
+</resources>

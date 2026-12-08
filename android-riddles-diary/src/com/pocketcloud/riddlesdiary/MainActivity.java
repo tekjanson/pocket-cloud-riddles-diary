@@ -162,6 +162,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String getAppVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+            return "1.4.0";
+        }
+    }
+
     private void updateStatus() {
         boolean overlayOk = Settings.canDrawOverlays(this);
         boolean accOk = DiaryAccessibilityService.isConnected();
@@ -169,6 +177,7 @@ public class MainActivity extends Activity {
         boolean remoteOk = config != null && config.remoteToken != null && !config.remoteToken.isEmpty();
         boolean svcOk = OverlayService.isRunning();
         statusView.setText(
+                "App Version: v" + getAppVersionName() + "\n" +
                 "Overlay Permission: " + (overlayOk ? "OK" : "MISSING") + "\n" +
                 "Accessibility Capture: " + (accOk ? "ACTIVE" : "OFF") + "\n" +
                 "Microphone Permission: " + (micOk ? "OK" : "MISSING") + "\n" +
@@ -181,7 +190,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 JSONObject h = ApiClient.getHealth(config);
-                String msg = "Backend OK · model=" + h.optString("fastModel") + " · pages=" + h.optInt("pageCount", 1);
+                String msg = "Backend OK v" + h.optString("version", "?") + " · model=" + h.optString("fastModel") + " · pages=" + h.optInt("pageCount", 1);
                 runOnUiThread(() -> statusView.setText(statusView.getText() + "\n" + msg));
             } catch (Exception e) {
                 runOnUiThread(() -> statusView.setText(statusView.getText() + "\nBackend Error: " + e.getMessage()));

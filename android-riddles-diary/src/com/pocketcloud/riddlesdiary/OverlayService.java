@@ -1438,6 +1438,7 @@ public class OverlayService extends Service {
         public void onDone(JSONObject payload) {
             if (token.cancelled.get()) return;
             final long ttftMs = payload.optLong("ttftMs", 0L);
+            final boolean fastPath = payload.optBoolean("fastPath", false);
             final String nbId = payload.optString("notebookId", "");
             final String pgId = payload.optString("pageId", "");
             svc.handler.post(() -> {
@@ -1448,9 +1449,13 @@ public class OverlayService extends Service {
                 svc.inkCanvasView.resetPendingCheckCounters();
                 svc.saveCurrentPageLocally();
                 svc.syncCurrentPageToServerAsync();
-                svc.setStatus(ttftMs > 0
-                        ? String.format(Locale.US, "Ready · %.1fs", ttftMs / 1000.0)
-                        : "Ready");
+                if (fastPath) {
+                    svc.setStatus(String.format(Locale.US, "Fast · %dms", Math.max(1L, ttftMs)));
+                } else {
+                    svc.setStatus(ttftMs > 0
+                            ? String.format(Locale.US, "Ready · %.1fs", ttftMs / 1000.0)
+                            : "Ready");
+                }
             });
         }
 

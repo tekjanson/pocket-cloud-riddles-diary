@@ -1,6 +1,6 @@
 {
   "name": "riddles-diary",
-  "version": "1.0.4",
+  "version": "1.0.6",
   "private": false,
   "description": "Universal e-ink stylus overlay & two-stage Paper AI pipeline",
   "main": "server.js",

@@ -305,6 +305,152 @@ function createVaultClient(opts = {}) {
     };
   }
 
+  /**
+   * Ensure an empty-password row exists in the Waymark vault sheet.
+   */
+  async function ensureEntry({ site, serviceId = "", username = "", url = "", category = "Cluster", notes = "" } = {}) {
+    const cleanSite = String(site || "").trim();
+    if (!cleanSite) {
+      throw Object.assign(new Error("site is required"), { statusCode: 400 });
+    }
+    const cleanServiceId = String(serviceId || "").trim();
+    const cleanUsername = String(username || "").trim();
+    const cleanUrl = String(url || "").trim();
+    const cleanCategory = String(category || "Cluster").trim();
+    const cleanNotes = String(notes || "").trim();
+
+    const { cfg, cols, values, entries } = await fetchParsedRows();
+    const existing =
+      (cleanServiceId && entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === cleanServiceId.toLowerCase())) ||
+      entries.find((e) => e.site.toLowerCase() === cleanSite.toLowerCase());
+
+    if (existing) {
+      return {
+        created: false,
+        rowNumber: existing.rowNumber,
+        site: existing.site,
+        serviceId: existing.serviceId,
+        hasUsername: Boolean(existing.usernameRaw),
+        hasPassword: Boolean(existing.passwordRaw),
+        sheetId: cfg.sheetId,
+        sheetUrl: cfg.sheetUrl,
+      };
+    }
+
+    const nextRow = Math.max(2, values.length + 1);
+    let finalNotes = cleanNotes;
+    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
+      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    }
+
+    const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
+    const row = new Array(maxCol + 1).fill("");
+    row[cols.site] = cleanSite;
+    row[cols.username] = cleanUsername;
+    row[cols.password] = "";
+    row[cols.url] = cleanUrl;
+    row[cols.category] = cleanCategory;
+    row[cols.notes] = finalNotes;
+
+    const endCol = colLetter(maxCol);
+    await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+
+    return {
+      created: true,
+      rowNumber: nextRow,
+      site: cleanSite,
+      serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
+      hasUsername: Boolean(cleanUsername),
+      hasPassword: false,
+      sheetId: cfg.sheetId,
+      sheetUrl: cfg.sheetUrl,
+    };
+  }
+
+  /**
+   * Encrypt a password in memory with local vault.key and store it in the Waymark sheet.
+   */
+  async function setSecretEntry({ site, serviceId = "", username = "", password = "", url = "", category = "Cluster", notes = "" } = {}) {
+    const cleanServiceId = String(serviceId || "").trim();
+    const cleanSite = String(site || cleanServiceId || "").trim();
+    if (!cleanSite) {
+      throw Object.assign(new Error("site or serviceId is required"), { statusCode: 400 });
+    }
+    const cleanPassword = String(password || "");
+    if (!cleanPassword.trim()) {
+      throw Object.assign(new Error("password is required"), { statusCode: 400 });
+    }
+
+    const key = readLocalKey();
+    if (!key) {
+      throw Object.assign(new Error("Local vault.key not found — run clusterctl secrets init or set-key first"), {
+        statusCode: 400,
+      });
+    }
+
+    const cleanUsername = String(username || "").trim();
+    const cleanUrl = String(url || "").trim();
+    const cleanCategory = String(category || "Cluster").trim();
+    const cleanNotes = String(notes || "").trim();
+
+    const { cfg, cols, values, entries } = await fetchParsedRows();
+    const encryptedPassword = encryptCell(key, cfg.sheetId, cleanPassword);
+
+    const existing =
+      (cleanServiceId && entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === cleanServiceId.toLowerCase())) ||
+      entries.find((e) => e.site.toLowerCase() === cleanSite.toLowerCase());
+
+    if (existing) {
+      const passCell = `${colLetter(cols.password)}${existing.rowNumber}`;
+      await sheets.updateRange(cfg.sheetId, passCell, [[encryptedPassword]]);
+      if (cleanUsername && cleanUsername !== existing.usernameRaw) {
+        const userCell = `${colLetter(cols.username)}${existing.rowNumber}`;
+        await sheets.updateRange(cfg.sheetId, userCell, [[cleanUsername]]);
+      }
+      return {
+        created: false,
+        rowNumber: existing.rowNumber,
+        site: existing.site,
+        serviceId: existing.serviceId || cleanServiceId || null,
+        hasUsername: Boolean(cleanUsername || existing.usernameRaw),
+        hasPassword: true,
+        encrypted: true,
+        sheetId: cfg.sheetId,
+        sheetUrl: cfg.sheetUrl,
+      };
+    }
+
+    const nextRow = Math.max(2, values.length + 1);
+    let finalNotes = cleanNotes;
+    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
+      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    }
+
+    const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
+    const row = new Array(maxCol + 1).fill("");
+    row[cols.site] = cleanSite;
+    row[cols.username] = cleanUsername;
+    row[cols.password] = encryptedPassword;
+    row[cols.url] = cleanUrl;
+    row[cols.category] = cleanCategory;
+    row[cols.notes] = finalNotes;
+
+    const endCol = colLetter(maxCol);
+    await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+
+    return {
+      created: true,
+      rowNumber: nextRow,
+      site: cleanSite,
+      serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
+      hasUsername: Boolean(cleanUsername),
+      hasPassword: true,
+      encrypted: true,
+      sheetId: cfg.sheetId,
+      sheetUrl: cfg.sheetUrl,
+    };
+  }
+
   return {
     configPath,
     keyPath,
@@ -316,6 +462,8 @@ function createVaultClient(opts = {}) {
     getMetadataStatus,
     resolveSecret,
     encryptPlaintextPasswords,
+    ensureEntry,
+    setSecretEntry,
   };
 }
 

@@ -3,8 +3,64 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { GRAPH_VERSION, isCriticalDeviceTarget, slugify } = require("./schema");
+const { GRAPH_VERSION, isCriticalDeviceTarget, schemaRegistry, slugify } = require("./schema");
 const { BUILTIN_ACTIONS } = require("./builtin-actions");
+const { createSqliteIndex } = require("./sqlite-index");
+
+function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = Number(a[i]) || 0;
+    const vb = Number(b[i]) || 0;
+    dot += va * vb;
+    magA += va * va;
+    magB += vb * vb;
+  }
+  const denom = Math.sqrt(magA) * Math.sqrt(magB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+function matchesNodeFilter(node, filter = {}) {
+  if (!node) return false;
+  if (filter.type && node.type !== filter.type) return false;
+  if (filter.namespace) {
+    const ns = node.namespace || schemaRegistry.inferNamespace(node.type);
+    if (ns !== filter.namespace) return false;
+  }
+  if (filter.privacyMax) {
+    const priv = node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs);
+    if (!schemaRegistry.isAllowedPrivacy(priv, filter.privacyMax)) return false;
+  }
+  if (filter.verified !== undefined && Boolean(node.verified) !== Boolean(filter.verified)) return false;
+  if (filter.tag && !(node.tags || []).includes(filter.tag)) return false;
+  if (filter.attrs && typeof filter.attrs === "object") {
+    for (const [k, v] of Object.entries(filter.attrs)) {
+      if (!node.attrs || node.attrs[k] !== v) return false;
+    }
+  }
+  if (filter.query) {
+    const q = String(filter.query).trim().toLowerCase();
+    const hay = [
+      node.id,
+      node.label,
+      node.type,
+      ...(node.aliases || []),
+      ...(node.tags || []),
+      node.attrs && node.attrs.description,
+      node.attrs && node.attrs.summary,
+      node.attrs && node.attrs.roomId,
+      node.attrs && node.attrs.roomName,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
 
 function cloneJson(v) {
   return JSON.parse(JSON.stringify(v));
@@ -106,6 +162,9 @@ class KnowledgeGraphStore {
       process.env.POCKET_CLOUD_GRAPH_PATH ||
       path.resolve(__dirname, "..", "..", ".cluster", "knowledge-graph.json");
     this.filePath = opts.filePath || defaultPath;
+    this.disableSqliteIndex = Boolean(opts.disableSqliteIndex);
+    this.sqliteDbPath = opts.sqliteDbPath || (this.filePath ? this.filePath.replace(/\.json$/i, "") + ".sqlite" : null);
+    this._sqliteIndex = !this.disableSqliteIndex && this.sqliteDbPath ? createSqliteIndex(this.sqliteDbPath) : null;
     this.state = createEmptyGraphState();
     this._loaded = false;
   }
@@ -175,7 +234,15 @@ class KnowledgeGraphStore {
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2) + "\n", "utf8");
     fs.renameSync(tmp, this.filePath);
+    this._syncSqliteIndex();
     return this.state;
+  }
+
+  _syncSqliteIndex() {
+    if (!this._sqliteIndex || !this._sqliteIndex.isAvailable()) return;
+    try {
+      this._sqliteIndex.rebuild(this.state);
+    } catch {}
   }
 
   seedBuiltinActions() {
@@ -205,44 +272,347 @@ class KnowledgeGraphStore {
     this.seedBuiltinActions();
   }
 
-  upsertNode({ id, type, label, aliases = [], tags = [], attrs = {} }) {
+  upsertNode({
+    id,
+    type,
+    label,
+    aliases = [],
+    tags = [],
+    attrs = {},
+    namespace = null,
+    privacyScope = null,
+    source = null,
+    confidence = null,
+    observedAt = null,
+    validFrom = null,
+    validTo = null,
+  }) {
     this.ensureLoaded();
     if (!id || !type) throw new Error("upsertNode requires id and type");
     const prev = this.state.nodes[id];
+    const now = new Date().toISOString();
     const mergedAliases = Array.from(
       new Set([...(prev ? prev.aliases || [] : []), ...(aliases || [])].filter(Boolean).map(String))
     );
     const mergedTags = Array.from(
       new Set([...(prev ? prev.tags || [] : []), ...(tags || [])].filter(Boolean).map(String))
     );
+    const mergedAttrs = { ...(prev ? prev.attrs : {}), ...(attrs || {}) };
+    const resolvedNs = namespace || (prev && prev.namespace) || schemaRegistry.inferNamespace(type);
+    const resolvedPriv =
+      privacyScope ||
+      (prev && prev.privacyScope) ||
+      schemaRegistry.inferPrivacyScope(type, mergedAttrs);
+    const effObserved = observedAt || (prev && prev.observedAt) || now;
     const node = {
       id: String(id),
       type: String(type),
       label: String(label || (prev && prev.label) || id),
       aliases: mergedAliases,
       tags: mergedTags,
-      attrs: { ...(prev ? prev.attrs : {}), ...(attrs || {}) },
-      updatedAt: new Date().toISOString(),
+      namespace: resolvedNs,
+      privacyScope: resolvedPriv,
+      attrs: mergedAttrs,
+      observedAt: effObserved,
+      validFrom: validFrom || (prev && prev.validFrom) || effObserved,
+      validTo: validTo !== undefined && validTo !== null ? validTo : (prev ? prev.validTo ?? null : null),
+      updatedAt: now,
     };
+    const effSource = source || (mergedAttrs && mergedAttrs.source) || (prev && prev.source) || null;
+    if (effSource) node.source = String(effSource);
+    const effConf = confidence !== null && confidence !== undefined ? Number(confidence) : prev ? prev.confidence : undefined;
+    if (effConf !== undefined && Number.isFinite(effConf)) node.confidence = effConf;
     this.state.nodes[node.id] = node;
     return node;
   }
 
-  upsertEdge({ from, to, type, attrs = {} }) {
+  upsertEdge({
+    from,
+    to,
+    type,
+    attrs = {},
+    qualifier = null,
+    namespace = null,
+    privacyScope = null,
+    source = null,
+    confidence = null,
+    observedAt = null,
+    validFrom = null,
+    validTo = null,
+  }) {
     this.ensureLoaded();
     if (!from || !to || !type) throw new Error("upsertEdge requires from, to, and type");
-    const id = `${from}|${type}|${to}`;
+    const id = qualifier ? `${from}|${type}|${to}|${qualifier}` : `${from}|${type}|${to}`;
     const idx = this.state.edges.findIndex((e) => e.id === id);
+    const prev = idx >= 0 ? this.state.edges[idx] : null;
+    const now = new Date().toISOString();
+    const mergedAttrs = { ...(prev ? prev.attrs : {}), ...(attrs || {}) };
+    const fromNode = this.state.nodes[from];
+    const toNode = this.state.nodes[to];
+    const resolvedNs =
+      namespace ||
+      (prev && prev.namespace) ||
+      schemaRegistry.getEdgeTypeMeta(type).namespace ||
+      (fromNode && fromNode.namespace) ||
+      "custom";
+    const resolvedPriv =
+      privacyScope ||
+      (prev && prev.privacyScope) ||
+      ((fromNode && fromNode.privacyScope === "vault") || (toNode && toNode.privacyScope === "vault")
+        ? "vault"
+        : (fromNode && fromNode.privacyScope === "private") || (toNode && toNode.privacyScope === "private")
+          ? "private"
+          : "lan");
+    const effObserved = observedAt || (prev && prev.observedAt) || now;
     const edge = {
       id,
       from: String(from),
       to: String(to),
       type: String(type),
-      attrs: { ...(idx >= 0 ? this.state.edges[idx].attrs : {}), ...(attrs || {}) },
+      namespace: resolvedNs,
+      privacyScope: resolvedPriv,
+      observedAt: effObserved,
+      validFrom: validFrom || (prev && prev.validFrom) || effObserved,
+      validTo: validTo !== undefined ? validTo : prev && prev.validTo !== undefined ? prev.validTo : null,
+      attrs: mergedAttrs,
     };
+    const effSource = source || (mergedAttrs && mergedAttrs.source) || (prev && prev.source) || null;
+    if (effSource) edge.source = String(effSource);
+    const effConf =
+      confidence !== null && confidence !== undefined
+        ? Number(confidence)
+        : mergedAttrs && mergedAttrs.confidence !== undefined
+          ? Number(mergedAttrs.confidence)
+          : prev
+            ? prev.confidence
+            : undefined;
+    if (effConf !== undefined && Number.isFinite(effConf)) edge.confidence = effConf;
     if (idx >= 0) this.state.edges[idx] = edge;
     else this.state.edges.push(edge);
     return edge;
+  }
+
+  isEdgeActiveAt(edge, asOf = null) {
+    if (!edge) return false;
+    const ts = asOf ? String(asOf) : null;
+    if (!ts) {
+      return !edge.validTo;
+    }
+    if (edge.validFrom && String(edge.validFrom) > ts) return false;
+    if (edge.validTo && String(edge.validTo) <= ts) return false;
+    return true;
+  }
+
+  retireEdge(edgeId, { validTo = null, supersededBy = null, reason = null } = {}) {
+    this.ensureLoaded();
+    const edge = (this.state.edges || []).find((e) => e.id === edgeId);
+    if (!edge) return null;
+    edge.validTo = validTo || new Date().toISOString();
+    if (supersededBy) edge.supersededBy = String(supersededBy);
+    if (reason) edge.retiredReason = String(reason);
+    return edge;
+  }
+
+  searchFts(query, opts = {}) {
+    this.ensureLoaded();
+    if (this._sqliteIndex && this._sqliteIndex.isAvailable()) {
+      const hits = this._sqliteIndex.search(query, opts);
+      if (hits.length > 0) return hits;
+    }
+    const privacyMax = opts.privacyMax || "vault";
+    const limit = Math.max(1, Number(opts.limit) || 25);
+    const nodes = this.findNodes({ type: opts.type || null, query, limit: limit * 2 }).filter((n) => {
+      const ns = n.namespace || schemaRegistry.inferNamespace(n.type);
+      const priv = n.privacyScope || schemaRegistry.inferPrivacyScope(n.type, n.attrs);
+      if (opts.namespace && ns !== opts.namespace) return false;
+      return schemaRegistry.isAllowedPrivacy(priv, privacyMax);
+    });
+    return nodes.slice(0, limit).map((n) => ({
+      id: n.id,
+      type: n.type,
+      label: n.label,
+      namespace: n.namespace || schemaRegistry.inferNamespace(n.type),
+      privacyScope: n.privacyScope || schemaRegistry.inferPrivacyScope(n.type, n.attrs),
+      verified: Boolean(n.verified),
+      score: 0.5,
+    }));
+  }
+
+  queryPattern({ nodeFilter = {}, hops = [], asOf = null, privacyMax = "vault", namespace = null, limit = 50 } = {}) {
+    this.ensureLoaded();
+    const maxMatches = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const seedFilter = { ...nodeFilter, privacyMax };
+    if (namespace && !seedFilter.namespace) seedFilter.namespace = namespace;
+    const seeds = Object.values(this.state.nodes || {}).filter((n) => matchesNodeFilter(n, seedFilter));
+
+    let frontier = seeds.map((s) => ({ seed: s, current: s, path: [] }));
+    for (const hop of Array.isArray(hops) ? hops : []) {
+      const nextFrontier = [];
+      const dir = hop.direction || "out";
+      const edgeType = hop.edgeType || null;
+      const targetFilter = { ...(hop.targetFilter || {}), privacyMax };
+      for (const item of frontier) {
+        for (const e of this.state.edges || []) {
+          if (edgeType && e.type !== edgeType) continue;
+          if (!this.isEdgeActiveAt(e, asOf)) continue;
+          const ePriv = e.privacyScope || "private";
+          if (!schemaRegistry.isAllowedPrivacy(ePriv, privacyMax)) continue;
+          const matchOut = (dir === "out" || dir === "both") && e.from === item.current.id;
+          const matchIn = (dir === "in" || dir === "both") && e.to === item.current.id;
+          if (!matchOut && !matchIn) continue;
+          const nextId = matchOut ? e.to : e.from;
+          const nextNode = this.state.nodes[nextId];
+          if (!matchesNodeFilter(nextNode, targetFilter)) continue;
+          nextFrontier.push({
+            seed: item.seed,
+            current: nextNode,
+            path: [...item.path, { edge: e, node: nextNode }],
+          });
+        }
+      }
+      frontier = nextFrontier;
+      if (!frontier.length) break;
+    }
+
+    const matches = frontier.slice(0, maxMatches).map((m) => ({
+      seed: m.seed,
+      target: m.current,
+      path: m.path,
+    }));
+    return { count: matches.length, matches };
+  }
+
+  compileContext({
+    query = "",
+    surface = "general",
+    namespaces = null,
+    privacyMax = "lan",
+    tokenBudget = 1200,
+    asOf = null,
+    queryVector = null,
+    vectorLookup = null,
+  } = {}) {
+    this.ensureLoaded();
+    const budget = Math.max(100, Number(tokenBudget) || 1200);
+    const nsSet = Array.isArray(namespaces) && namespaces.length ? new Set(namespaces) : null;
+    const terms = String(query || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+
+    const ftsScores = new Map();
+    if (query && this._sqliteIndex && this._sqliteIndex.isAvailable()) {
+      for (const hit of this._sqliteIndex.search(query, { privacyMax, limit: 60 })) {
+        ftsScores.set(hit.id, hit.score);
+      }
+    }
+
+    const candidates = [];
+    for (const node of Object.values(this.state.nodes || {})) {
+      const ns = node.namespace || schemaRegistry.inferNamespace(node.type);
+      const priv = node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs);
+      if (nsSet && !nsSet.has(ns)) continue;
+      if (!schemaRegistry.isAllowedPrivacy(priv, privacyMax)) continue;
+
+      let score = ftsScores.get(node.id) || 0;
+      if (terms.length > 0) {
+        const hay = [
+          node.id,
+          node.label,
+          node.type,
+          ...(node.aliases || []),
+          ...(node.tags || []),
+          node.attrs && node.attrs.description,
+          node.attrs && node.attrs.summary,
+          node.attrs && node.attrs.content,
+          node.attrs && node.attrs.roomName,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        for (const t of terms) {
+          if (hay.includes(t)) score += node.label.toLowerCase().includes(t) ? 1.2 : 0.6;
+        }
+      } else {
+        score += 0.25;
+      }
+      if (Array.isArray(queryVector)) {
+        const vec = (typeof vectorLookup === "function" ? vectorLookup(node.id) : null) || (node.attrs && node.attrs.embedding);
+        if (Array.isArray(vec)) {
+          const cos = cosineSimilarity(queryVector, vec);
+          if (cos > 0.45) score += (cos - 0.42) * 8.0;
+        }
+      }
+      if (node.verified && (score > 0 || terms.length === 0)) score += 0.15;
+      if (score > 0 || terms.length === 0) {
+        candidates.push({ node, score });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
+
+    const selectedNodes = [];
+    const selectedIds = new Set();
+    let usedTokens = 40;
+    let omittedCount = 0;
+
+    for (const { node, score } of candidates) {
+      const compact = {
+        id: node.id,
+        type: node.type,
+        label: node.label,
+        namespace: node.namespace || schemaRegistry.inferNamespace(node.type),
+        privacyScope: node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs),
+        verified: Boolean(node.verified),
+        score: Number(score.toFixed(3)),
+        summary: (node.attrs && (node.attrs.summary || node.attrs.description || node.attrs.content || node.notes)) || null,
+      };
+      const cost = Math.ceil(JSON.stringify(compact).length / 4);
+      if (usedTokens + cost > budget) {
+        omittedCount += 1;
+        continue;
+      }
+      usedTokens += cost;
+      selectedNodes.push(compact);
+      selectedIds.add(node.id);
+    }
+
+    const selectedEdges = [];
+    for (const e of this.state.edges || []) {
+      if (!selectedIds.has(e.from) && !selectedIds.has(e.to)) continue;
+      if (!this.isEdgeActiveAt(e, asOf)) continue;
+      const ePriv = e.privacyScope || "private";
+      if (!schemaRegistry.isAllowedPrivacy(ePriv, privacyMax)) continue;
+      const fromNode = this.state.nodes[e.from];
+      const toNode = this.state.nodes[e.to];
+      if (!fromNode || !toNode) continue;
+      if (!schemaRegistry.isAllowedPrivacy(fromNode.privacyScope || schemaRegistry.inferPrivacyScope(fromNode.type, fromNode.attrs), privacyMax)) continue;
+      if (!schemaRegistry.isAllowedPrivacy(toNode.privacyScope || schemaRegistry.inferPrivacyScope(toNode.type, toNode.attrs), privacyMax)) continue;
+      const edgeCost = 18;
+      if (usedTokens + edgeCost > budget) break;
+      usedTokens += edgeCost;
+      selectedEdges.push({
+        id: e.id,
+        from: e.from,
+        type: e.type,
+        to: e.to,
+        validFrom: e.validFrom || null,
+        validTo: e.validTo || null,
+      });
+    }
+
+    return {
+      surface,
+      privacyMax,
+      namespaces: nsSet ? Array.from(nsSet) : null,
+      tokenBudget: budget,
+      estimatedTokens: usedTokens,
+      nodeCount: selectedNodes.length,
+      edgeCount: selectedEdges.length,
+      omittedCount,
+      nodes: selectedNodes,
+      edges: selectedEdges,
+    };
   }
 
   getNode(id) {

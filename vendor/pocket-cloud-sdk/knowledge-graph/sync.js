@@ -8,6 +8,7 @@ const path = require("path");
 const { execFileSync } = require("child_process");
 const { CRITICAL_PLUG_IDS, isCriticalDeviceTarget, slugify } = require("./schema");
 const { runInferenceEngine } = require("./inference");
+const { collectorRegistry } = require("./collectors");
 
 const FALLBACK_APP_SHARED_LIBS = {
   "home-hub": ["event-bus"],
@@ -813,6 +814,10 @@ async function syncKnowledgeGraph({
   cadStudioUrl = process.env.CAD_STUDIO_URL || null,
   evenCasterUrl = process.env.EVEN_CASTER_URL || null,
   fetchJson = defaultFetchJson,
+  runCollectors = null,
+  disableLocalCollectors = false,
+  riddlesDiaryDbPath = null,
+  evenCasterPalacePath = null,
 } = {}) {
   if (!store) throw new Error("syncKnowledgeGraph requires store");
   store.resetTopology();
@@ -2757,6 +2762,22 @@ async function syncKnowledgeGraph({
         }
       }
     }
+  }
+
+  // --- Layer 2b: Pluggable Domain Collectors (Riddle's Diary, Even Caster Palace, custom plugins) ---
+  const shouldRunCollectors =
+    runCollectors === true ||
+    (live !== false && !disableLocalCollectors && process.env.POCKET_CLOUD_SITE_CONFIG !== "none");
+  if (shouldRunCollectors) {
+    const collectorResults = await collectorRegistry.runCollectors(store, {
+      repoRoot,
+      live,
+      riddlesDiaryDbPath,
+      evenCasterPalacePath,
+    });
+    sources.collectors = Object.fromEntries(
+      Object.entries(collectorResults).map(([k, v]) => [k, Boolean(v && v.ok)])
+    );
   }
 
   // --- Layer 3: Inference & Gap-Verification Engine ---

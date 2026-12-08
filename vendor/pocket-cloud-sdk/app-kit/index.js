@@ -15,6 +15,7 @@ const {
 } = require("./site-config");
 const { resolveAppDataDir, resolveClusterToken } = require("./runtime");
 const { createAgyClient } = require("./agy-client");
+const { createLocalAiClient } = require("./local-ai");
 
 const SECURITY_HEADERS = Object.freeze({
   "X-Content-Type-Options": "nosniff",
@@ -311,4 +312,5 @@ module.exports = {
   resolveAppDataDir,
   resolveClusterToken,
   createAgyClient,
+  createLocalAiClient,
 };

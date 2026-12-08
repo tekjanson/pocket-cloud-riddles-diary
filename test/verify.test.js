@@ -8,7 +8,13 @@ const path = require("path");
 
 const { createRiddlesDiaryApp } = require("../server");
 const { normalizeSurfaceContext, formatSurfaceContextForPrompt } = require("../lib/surface-context");
-const { createInkStreamParser, META_MARKER, INCOMPLETE_MARKER } = require("../lib/agy-pipeline");
+const {
+  createInkStreamParser,
+  stripDiaryWakePrefix,
+  formatVoiceFastReply,
+  META_MARKER,
+  INCOMPLETE_MARKER,
+} = require("../lib/agy-pipeline");
 const { pcm16ToWavBuffer } = require("../lib/transcribe");
 const { materializePrintBlocks } = require("../lib/paper-printer");
 
@@ -98,6 +104,15 @@ function makeMockFetch(calls = [], opts = {}) {
     }
     if (url.includes("/esp-flasher/api/overview")) {
       return new Response(JSON.stringify({ ok: true, scan: { nodes: [] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/agy/voice-command")) {
+      if (typeof opts.handleVoiceCommand === "function") {
+        return opts.handleVoiceCommand(parsedBody);
+      }
+      return new Response(JSON.stringify({ ok: true, matched: false }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -194,6 +209,28 @@ function makeMockFetch(calls = [], opts = {}) {
         return new Response(
           makeSseStream([
             { type: "delta", text: "Sending that off now — keep writing while it runs.\n" },
+            { type: "delta", text: `${META_MARKER}${meta}` },
+            { type: "done" },
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+      if (mode === "ink_smarthome") {
+        const meta = JSON.stringify({
+          transcription: "off all lights",
+          smartHomeCommand: "turn off all lights",
+          memoryOps: [],
+          printBlocks: [],
+          proposedWorkload: {
+            title: "Turn off all lights",
+            kind: "cluster_action",
+            prompt: "Turn off all lights",
+          },
+          approvalAction: null,
+        });
+        return new Response(
+          makeSseStream([
+            { type: "delta", text: "Ready to dim the house—shall I turn off all lights?\n" },
             { type: "delta", text: `${META_MARKER}${meta}` },
             { type: "done" },
           ]),
@@ -577,6 +614,226 @@ test("security guards block cross-site writes, enforce CSP on PNGs, validate pri
     assert.equal(seenUrls.includes("https://example.com/x.png"), false);
     assert.equal(blocks.length, 1);
     assert.equal(blocks[0].title, "LocalPNG");
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("riddles-diary voice fast-path short-circuits smart-home commands before AGY", async () => {
+  assert.equal(stripDiaryWakePrefix("Hey Riddle, turn on the kitchen sink light"), "turn on the kitchen sink light");
+  assert.equal(stripDiaryWakePrefix("Tom Riddle: turn off the foyer light"), "turn off the foyer light");
+  assert.equal(
+    formatVoiceFastReply({ summary: "kitchen sink light -> ON (30%)" }),
+    "Kitchen sink light → ON (30%)."
+  );
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-voice-fast-"));
+  const calls = [];
+  let voiceMode = "match";
+  const app = createRiddlesDiaryApp({
+    port: 0,
+    basePath: "/riddles-diary",
+    nodeId: "test-host",
+    agyHost: "test-host",
+    dataDir,
+    disableMqtt: true,
+    enableWarmWorker: false,
+    fetchFn: makeMockFetch(calls, {
+      handleVoiceCommand: (body) => {
+        if (voiceMode === "error500") {
+          return new Response(JSON.stringify({ ok: false, error: "agent down" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (voiceMode === "matched_fail") {
+          return new Response(JSON.stringify({ ok: false, matched: true, error: "home-hub offline" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const txt = String((body && body.text) || "");
+        const isFoyer = /foyer/i.test(txt);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            matched: true,
+            fastPath: true,
+            durationMs: 32,
+            summary: isFoyer ? "foyer light -> OFF" : "kitchen sink light -> ON",
+            intent: {
+              kind: "light",
+              targetId: isFoyer ? "foyer" : "kitchen_sink",
+              label: isFoyer ? "foyer light" : "kitchen sink light",
+              state: isFoyer ? "OFF" : "ON",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    }),
+  });
+
+  const info = await app.start();
+  const baseUrl = `http://127.0.0.1:${info.port}/riddles-diary`;
+
+  try {
+    // 1. /api/turn-stream short-circuits with zero AGY / catalog calls
+    calls.length = 0;
+    const sseResp = await fetch(`${baseUrl}/api/turn-stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voiceTranscript: "Hey Riddle, turn on the kitchen sink light",
+        surfaceContext: { kind: "diary" },
+        persona: "diary",
+      }),
+    });
+    assert.equal(sseResp.status, 200);
+    const events = parseSseEvents(await sseResp.text());
+    const inkDelta = events.filter((e) => e.name === "ink_delta").map((e) => e.data.delta).join("");
+    assert.equal(inkDelta, "Kitchen sink light → ON.");
+    const doneEv = events.find((e) => e.name === "done");
+    assert.ok(doneEv);
+    assert.equal(doneEv.data.fastPath, true);
+    assert.equal(doneEv.data.response.model, "voice-fast-path");
+    assert.equal(doneEv.data.snapshot.voiceTranscript, "Hey Riddle, turn on the kitchen sink light");
+
+    const voiceCall = calls.find((c) => c.url.includes("/api/agy/voice-command"));
+    assert.ok(voiceCall);
+    assert.equal(voiceCall.body.text, "turn on the kitchen sink light");
+    assert.equal(calls.some((c) => c.url.includes("/api/agy/chat")), false);
+    assert.equal(calls.some((c) => c.url.includes("/api/agy/models")), false);
+    assert.equal(calls.some((c) => c.url.includes("/cad-studio/api/projects")), false);
+    assert.equal(calls.some((c) => c.url.includes("/esp-flasher/api/overview")), false);
+
+    // 2. /api/respond also short-circuits cleanly
+    calls.length = 0;
+    const respJson = await fetch(`${baseUrl}/api/respond`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voiceTranscript: "Turn off the foyer light",
+        surfaceContext: { kind: "diary" },
+      }),
+    }).then((r) => r.json());
+    assert.equal(respJson.ok, true);
+    assert.equal(respJson.fastPath, true);
+    assert.equal(respJson.response.replyText, "Foyer light → OFF.");
+    assert.equal(calls.some((c) => c.url.includes("/api/agy/chat")), false);
+
+    // 3. Matched-but-failed or HTTP 500 falls through cleanly to AGY
+    for (const mode of ["matched_fail", "error500"]) {
+      voiceMode = mode;
+      calls.length = 0;
+      const fallbackResp = await fetch(`${baseUrl}/api/turn-stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voiceTranscript: "Hey Riddle, turn on the kitchen sink light",
+          surfaceContext: { kind: "diary" },
+        }),
+      });
+      assert.equal(fallbackResp.status, 200);
+      const fbEvents = parseSseEvents(await fallbackResp.text());
+      const fbDone = fbEvents.find((e) => e.name === "done");
+      assert.ok(fbDone);
+      assert.equal(fbDone.data.fastPath, false);
+      assert.equal(calls.some((c) => c.url.includes("/api/agy/chat")), true);
+    }
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("riddles-diary handwritten ink smart-home commands and cluster_action workloads short-circuit via voice fast-path", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-ink-fast-"));
+  const calls = [];
+  let streamMode = "ink_smarthome";
+  const app = createRiddlesDiaryApp({
+    port: 0,
+    basePath: "/riddles-diary",
+    nodeId: "test-host",
+    agyHost: "test-host",
+    dataDir,
+    disableMqtt: true,
+    enableWarmWorker: false,
+    fetchFn: makeMockFetch(calls, {
+      getNextStreamMode: () => streamMode,
+      handleVoiceCommand: (body) => {
+        const txt = String((body && body.text) || "");
+        if (/all lights/i.test(txt)) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              matched: true,
+              fastPath: true,
+              durationMs: 28,
+              summary: "all lights -> OFF",
+              intent: { kind: "light", targetId: "all_lights", label: "all lights", state: "OFF" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, matched: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    }),
+  });
+
+  const info = await app.start();
+  const baseUrl = `http://127.0.0.1:${info.port}/riddles-diary`;
+
+  try {
+    // 1. Handwritten ink turn emits smartHomeCommand -> suppresses proposedWorkload & executes fast-path
+    calls.length = 0;
+    const sseResp = await fetch(`${baseUrl}/api/turn-stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        imageBase64: TINY_PNG_B64,
+        surfaceContext: { kind: "diary" },
+        persona: "diary",
+      }),
+    });
+    assert.equal(sseResp.status, 200);
+    const events = parseSseEvents(await sseResp.text());
+    const inkDelta = events.filter((e) => e.name === "ink_delta").map((e) => e.data.delta).join("");
+    assert.match(inkDelta, /All lights → OFF\./);
+    assert.equal(events.some((e) => e.name === "workload_proposed"), false);
+    const doneEv = events.find((e) => e.name === "done");
+    assert.ok(doneEv);
+    assert.equal(doneEv.data.fastPath, true);
+    assert.equal(doneEv.data.proposedWorkload, null);
+    assert.ok(calls.some((c) => c.url.includes("/api/agy/voice-command") && c.body.text === "turn off all lights"));
+
+    // 2. Approving a cluster_action workload titled "Turn off all lights" also uses voice-fast-path with zero AGY heavy chat
+    calls.length = 0;
+    const wl = app.workloadRunner.proposeWorkload({
+      notebookId: "diary-main",
+      proposal: {
+        title: "Turn off all lights",
+        kind: "cluster_action",
+        prompt: "Turn off all lights",
+      },
+    });
+    const approveRes = await fetch(`${baseUrl}/api/workloads/${encodeURIComponent(wl.id)}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).then((r) => r.json());
+    assert.equal(approveRes.ok, true);
+    await app.workloadRunner.waitAll();
+
+    const wlAfter = await fetch(`${baseUrl}/api/workloads?notebookId=diary-main`).then((r) => r.json());
+    const completed = wlAfter.workloads.find((w) => w.id === wl.id);
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.resultSummary, "All lights → OFF.");
+    assert.equal(calls.some((c) => c.url.includes("/api/agy/chat")), false);
   } finally {
     await app.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });

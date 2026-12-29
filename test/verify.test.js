@@ -16,7 +16,7 @@ const {
   INCOMPLETE_MARKER,
 } = require("../lib/agy-pipeline");
 const { pcm16ToWavBuffer } = require("../lib/transcribe");
-const { materializePrintBlocks } = require("../lib/paper-printer");
+const { materializePrintBlocks, resolveProjectId } = require("../lib/paper-printer");
 
 const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -149,6 +149,15 @@ function makeMockFetch(calls = [], opts = {}) {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.includes("/api/agy/sessions/") && method === "GET") {
+      if (typeof opts.handleGetSession === "function") {
+        return opts.handleGetSession(url);
+      }
+      return new Response(JSON.stringify({ error: "Not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.includes("/api/agy/stream/run-heavy-")) {
       return new Response(
         makeSseStream([
@@ -253,12 +262,6 @@ function makeMockFetch(calls = [], opts = {}) {
         { status: 200, headers: { "Content-Type": "text/event-stream" } }
       );
     }
-    if (url.includes("/api/ideas")) {
-      return new Response(JSON.stringify({ ok: true, id: "idea-1" }), {
-        status: 201,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
     return new Response(JSON.stringify({ error: "unexpected mock url" }), { status: 404 });
   };
 }
@@ -345,7 +348,7 @@ test("SQLite migration, multi-page notebooks, 3-tier memory, zero-filler streami
     const health = await fetch(`${baseUrl}/api/health`).then((r) => r.json());
     assert.equal(health.ok, true);
     assert.equal(health.dbReady, true);
-    assert.equal(health.fastModel, "gemini-4-hydrogen-low");
+    assert.equal(health.fastModel, "gemini-helium-low");
     assert.equal(health.turnCount, 1, "Legacy snapshot migrated into SQLite turns");
 
     const cfgRes = await fetch(`${baseUrl}/api/config`).then((r) => r.json());
@@ -836,6 +839,648 @@ test("riddles-diary handwritten ink smart-home commands and cluster_action workl
     assert.equal(calls.some((c) => c.url.includes("/api/agy/chat")), false);
   } finally {
     await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("ink-engine low-latency geometry, kinematic prediction, O(1) 2000-point benchmark, and palm rejection", () => {
+  const engine = require("../public/ink-engine");
+  const {
+    computeStrokeWidth,
+    computeSegmentCurve,
+    predictNextPoints,
+    computeDirtyRect,
+    LatencyTracker,
+    createInkController,
+  } = engine;
+
+  // 1. Quadratic midpoint smoothing geometry
+  const curve = computeSegmentCurve([0, 0], [10, 20], [30, 10]);
+  assert.deepEqual(curve.start, [5, 10]);
+  assert.deepEqual(curve.ctrl, [10, 20]);
+  assert.deepEqual(curve.end, [20, 15]);
+
+  // 2. Pressure & velocity stroke width modulation
+  const lightPen = computeStrokeWidth(2.6, 0.1, 0.2, "pen");
+  const heavyPen = computeStrokeWidth(2.6, 0.9, 0.2, "pen");
+  assert.ok(heavyPen > lightPen, "Higher pen pressure produces thicker stroke");
+  assert.ok(lightPen >= 1.4 && heavyPen <= 4.3);
+
+  // 3. Kinematic prediction: clamps max distance & suppresses overshoot on 90-degree corners
+  const straightPred = predictNextPoints([
+    [10, 10, 0],
+    [30, 10, 4],
+    [50, 10, 8],
+  ]);
+  assert.equal(straightPred.length, 1);
+  const dx = straightPred[0][0] - 50;
+  assert.ok(dx > 0 && dx <= 28.01, "Straight motion predicts forward clamped <= 28px");
+
+  const cornerPred = predictNextPoints([
+    [10, 10, 0],
+    [40, 10, 5],
+    [40, 40, 10],
+  ]);
+  assert.equal(cornerPred.length, 0, "Sharp 90-degree corner suppresses prediction overshoot");
+
+  // 4. Dirty rect integer snapping
+  const dr = computeDirtyRect([[10.2, 20.8], [24.4, 31.1]], 6, 760, 420);
+  assert.deepEqual(dr, { x: 4, y: 14, w: 27, h: 24 });
+
+  // 5. LatencyTracker p50/p95/avg
+  const tracker = new LatencyTracker(10);
+  for (let i = 1; i <= 10; i++) tracker.record(i * 0.1, i * 0.5);
+  const sum = tracker.summary();
+  assert.equal(sum.sampleCount, 10);
+  assert.ok(sum.p50 >= 0.4 && sum.p50 <= 0.6);
+  assert.ok(sum.p95 >= 0.9);
+
+  // 6. Dual-layer controller O(1) 2000-point benchmark + dirty rect + palm rejection
+  function makeMockCanvas() {
+    const listeners = new Map();
+    let rectCalls = 0;
+    const stats = {
+      beginPath: 0,
+      stroke: 0,
+      clearRect: 0,
+      desyncRequested: false,
+      opaqueRequested: false,
+      quadraticCurveTo: 0,
+    };
+    const ctx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "round",
+      lineJoin: "round",
+      setTransform() {},
+      save() {},
+      restore() {},
+      clearRect() {
+        stats.clearRect += 1;
+      },
+      fillRect() {},
+      beginPath() {
+        stats.beginPath += 1;
+      },
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {
+        stats.quadraticCurveTo += 1;
+      },
+      arc() {},
+      fill() {},
+      stroke() {
+        stats.stroke += 1;
+      },
+    };
+    return {
+      width: 760,
+      height: 420,
+      stats,
+      getRectCalls: () => rectCalls,
+      getContext(_type, opts) {
+        if (opts && opts.desynchronized) stats.desyncRequested = true;
+        if (opts && opts.alpha === false) stats.opaqueRequested = true;
+        return ctx;
+      },
+      getBoundingClientRect() {
+        rectCalls += 1;
+        return { left: 0, top: 0, width: 760, height: 420 };
+      },
+      setPointerCapture() {},
+      addEventListener(name, fn) {
+        listeners.set(name, fn);
+      },
+      removeEventListener(name) {
+        listeners.delete(name);
+      },
+      dispatch(name, ev) {
+        const fn = listeners.get(name);
+        if (fn) fn(ev);
+      },
+    };
+  }
+
+  const baseCanvas = makeMockCanvas();
+  const liveCanvas = makeMockCanvas();
+  let completedCount = 0;
+  let latencyUpdates = 0;
+
+  const ctrl = createInkController({
+    baseCanvas,
+    liveCanvas,
+    onStrokeComplete: () => {
+      completedCount += 1;
+    },
+    onLatencyUpdate: () => {
+      latencyUpdates += 1;
+    },
+  });
+
+  assert.equal(baseCanvas.stats.desyncRequested, true, "Base canvas requests desynchronized direct scanout");
+  assert.equal(baseCanvas.stats.opaqueRequested, true, "Base canvas requests opaque alpha:false for hardware overlay");
+  assert.equal(liveCanvas.stats.desyncRequested, true);
+  const rectCallsBefore = baseCanvas.getRectCalls();
+
+  const t0 = performance.now();
+  baseCanvas.dispatch("pointerdown", {
+    pointerId: 7,
+    pointerType: "pen",
+    button: 0,
+    clientX: 20,
+    clientY: 40,
+    pressure: 0.6,
+    timeStamp: t0,
+  });
+
+  for (let i = 1; i <= 2000; i++) {
+    const x = 20 + (i % 650);
+    const y = 40 + Math.floor(i / 650) * 30 + Math.sin(i * 0.1) * 8;
+    baseCanvas.dispatch("pointerrawupdate", {
+      pointerId: 7,
+      pointerType: "pen",
+      clientX: x,
+      clientY: y,
+      pressure: 0.55 + (i % 5) * 0.05,
+      timeStamp: t0 + i * 4,
+    });
+  }
+
+  baseCanvas.dispatch("pointerup", {
+    pointerId: 7,
+    pointerType: "pen",
+    clientX: 200,
+    clientY: 200,
+    pressure: 0.4,
+    timeStamp: t0 + 8004,
+  });
+  const totalElapsedMs = performance.now() - t0;
+
+  assert.equal(completedCount, 1);
+  assert.equal(latencyUpdates, 1, "DOM latency pill only updates on pen up, never mid-stroke");
+  assert.ok(totalElapsedMs / 2000 < 0.5, `Expected < 0.5ms avg per sample, got ${(totalElapsedMs / 2000).toFixed(4)}ms`);
+  assert.ok(baseCanvas.getRectCalls() - rectCallsBefore <= 1, "Zero getBoundingClientRect calls during move events");
+  assert.ok(baseCanvas.stats.stroke <= 2200, `O(N) base strokes expected, got ${baseCanvas.stats.stroke}`);
+  assert.ok(liveCanvas.stats.stroke <= 2200, `O(N) live strokes expected, got ${liveCanvas.stats.stroke}`);
+  assert.ok(liveCanvas.stats.clearRect >= 2, "Live overlay clears predicted tail dirty rect and clears on pen up");
+  assert.equal(baseCanvas.stats.clearRect, 0, "Confirmed ink on base canvas is never erased mid-stroke");
+
+  // Palm rejection: touch within 900ms of pen must be ignored
+  baseCanvas.dispatch("pointerdown", {
+    pointerId: 99,
+    pointerType: "touch",
+    clientX: 300,
+    clientY: 300,
+    pressure: 0.5,
+    timeStamp: performance.now(),
+  });
+  baseCanvas.dispatch("pointerup", {
+    pointerId: 99,
+    pointerType: "touch",
+    clientX: 300,
+    clientY: 300,
+    timeStamp: performance.now() + 10,
+  });
+  assert.equal(completedCount, 1, "Touch within palm-rejection window after pen input must be ignored");
+  ctrl.destroy();
+});
+
+test("ink-engine wires navigator.ink on pointermove even when pointerrawupdate fires and hides liveCanvas", async () => {
+  const engine = require("../public/ink-engine");
+  const trailCalls = [];
+  const origNav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      ink: {
+        requestPresenter: async () => ({
+          updateInkTrailStartPoint(ev, style) {
+            trailCalls.push({ type: ev.type, color: style.color });
+          },
+        }),
+      },
+    },
+  });
+
+  try {
+    function makeSimpleCanvas() {
+      const listeners = new Map();
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineCap: "round",
+        lineJoin: "round",
+        setTransform() {},
+        save() {},
+        restore() {},
+        clearRect() {},
+        fillRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        quadraticCurveTo() {},
+        arc() {},
+        fill() {},
+        stroke() {},
+      };
+      return {
+        width: 760,
+        height: 420,
+        hidden: false,
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 760, height: 420 }),
+        setPointerCapture() {},
+        addEventListener: (n, fn) => listeners.set(n, fn),
+        removeEventListener: (n) => listeners.delete(n),
+        dispatch: (n, ev) => listeners.get(n) && listeners.get(n)(ev),
+      };
+    }
+
+    const baseCanvas = makeSimpleCanvas();
+    const liveCanvas = makeSimpleCanvas();
+    const ctrl = engine.createInkController({ baseCanvas, liveCanvas });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(liveCanvas.hidden, true, "liveCanvas must hide when DelegatedInkTrailPresenter is active");
+
+    baseCanvas.dispatch("pointerdown", {
+      type: "pointerdown",
+      pointerId: 1,
+      pointerType: "pen",
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+      pressure: 0.5,
+      timeStamp: 100,
+    });
+    baseCanvas.dispatch("pointerrawupdate", {
+      type: "pointerrawupdate",
+      pointerId: 1,
+      pointerType: "pen",
+      clientX: 20,
+      clientY: 20,
+      pressure: 0.5,
+      timeStamp: 104,
+    });
+    baseCanvas.dispatch("pointermove", {
+      type: "pointermove",
+      pointerId: 1,
+      pointerType: "pen",
+      clientX: 25,
+      clientY: 25,
+      pressure: 0.5,
+      timeStamp: 108,
+    });
+    baseCanvas.dispatch("pointerup", {
+      type: "pointerup",
+      pointerId: 1,
+      pointerType: "pen",
+      clientX: 30,
+      clientY: 30,
+      pressure: 0.5,
+      timeStamp: 112,
+    });
+
+    assert.ok(trailCalls.some((c) => c.type === "pointermove"), "updateInkTrailStartPoint must be invoked with pointermove");
+    assert.equal(trailCalls.some((c) => c.type === "pointerrawupdate"), false, "Must never pass pointerrawupdate to Ink API");
+    ctrl.destroy();
+  } finally {
+    if (origNav === undefined) {
+      delete globalThis.navigator;
+    } else {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    }
+  }
+});
+
+test("riddles-diary public frontend wires dual-layer ink-engine and latency pill", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  assert.ok(html.includes('id="liveInkCanvas"'), "index.html must include liveInkCanvas overlay");
+  assert.ok(html.includes('id="penLatencyPill"'), "index.html must include penLatencyPill HUD");
+  assert.ok(html.includes('./ink-engine.js'), "index.html must load ./ink-engine.js");
+  assert.ok(appJs.includes("RiddlesInkEngine.createInkController"), "app.js must wire RiddlesInkEngine");
+});
+
+test("reconcile recovers orphaned running workloads from saved AGY sessions and is idempotent", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-reconcile-"));
+  const calls = [];
+  let app = null;
+
+  try {
+    const { createStore } = require("../lib/store");
+    const seedStore = createStore({ dataDir });
+    const nb = seedStore.ensureDefaultNotebook();
+    const pages = seedStore.listPages(nb.id);
+    const pgId = pages[0].id;
+    const orphaned = seedStore.createWorkload({
+      notebookId: nb.id,
+      pageId: pgId,
+      title: "Orphaned iPhone 16 Case",
+      summary: "Draft an iPhone 16 case in CAD Studio",
+      kind: "cad_build",
+      prompt: "Create iPhone 16 case",
+      status: "running",
+    });
+    seedStore.updateWorkload(orphaned.id, {
+      agyRunId: "run-orphan-1",
+      agySessionId: "agy-orphan-1",
+    });
+    seedStore.close();
+
+    const assistantReplyJson = JSON.stringify({
+      summary: "Your iPhone 16 case is finished and verified in CAD Studio.",
+      printBlocks: [
+        { type: "ink_text", text: "iPhone 16 Case Ready (77.9 x 152.6 x 11.7 mm)" },
+        {
+          type: "diagram",
+          title: "Case Cutouts",
+          nodes: [{ id: "n1", label: "Camera" }, { id: "n2", label: "USB-C" }],
+          edges: [{ from: "n1", to: "n2", label: "Body" }],
+        },
+      ],
+      memoryOps: [
+        { op: "remember", kind: "project", content: "Reconciled iPhone 16 case into Diary" },
+      ],
+    });
+
+    let releaseSessionFetch;
+    const sessionGate = new Promise((resolve) => {
+      releaseSessionFetch = resolve;
+    });
+
+    app = createRiddlesDiaryApp({
+      port: 0,
+      basePath: "/riddles-diary",
+      nodeId: "test-host",
+      agyHost: "test-host",
+      dataDir,
+      disableMqtt: true,
+      enableWarmWorker: false,
+      reconcileIntervalMs: 0,
+      fetchFn: makeMockFetch(calls, {
+        handleGetSession: async (url) => {
+          await sessionGate;
+          if (url.includes("agy-orphan-1")) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                session: {
+                  id: "agy-orphan-1",
+                  activeRunId: "run-followup-2",
+                  messages: [
+                    { id: "m1", role: "user", text: "Create iPhone 16 case" },
+                    { id: "m2", role: "assistant", status: "done", text: assistantReplyJson },
+                    { id: "m3", role: "user", text: "follow up message" },
+                    { id: "m4", role: "assistant", status: "streaming", text: "" },
+                  ],
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(JSON.stringify({ error: "Not found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      }),
+    });
+
+    const info = await app.start();
+    const baseUrl = `http://127.0.0.1:${info.port}/riddles-diary`;
+    const ac = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, { signal: ac.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const timer = setTimeout(() => ac.abort(), 4000);
+    let raw = "";
+    let released = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        raw += decoder.decode(value, { stream: true });
+        if (!released) {
+          released = true;
+          releaseSessionFetch();
+        }
+        if (raw.includes("event: workload_done")) break;
+      }
+    } finally {
+      clearTimeout(timer);
+      ac.abort();
+    }
+    const events = parseSseEvents(raw);
+    await app.workloadRunner.waitAll();
+
+    assert.ok(events.some((e) => e.name === "workload_done" && e.data.workload.id === orphaned.id));
+
+    const wlRes = await fetch(`${baseUrl}/api/workloads?notebookId=${encodeURIComponent(nb.id)}`).then((r) => r.json());
+    const recovered = wlRes.workloads.find((w) => w.id === orphaned.id);
+    assert.equal(recovered.status, "completed");
+    assert.match(recovered.resultSummary, /iPhone 16 case is finished/);
+    assert.equal(recovered.resultBlocks.length, 2);
+
+    const pageData = await fetch(`${baseUrl}/api/pages/${encodeURIComponent(pgId)}`).then((r) => r.json());
+    const wlBlocks = pageData.page.blocks.filter((b) => b.type === "workload_result" && b.workloadId === orphaned.id);
+    assert.equal(wlBlocks.length, 1);
+
+    const mems = app.store.listMemories({ notebookId: nb.id });
+    assert.ok(mems.some((m) => m.content.includes("Reconciled iPhone 16 case into Diary")));
+
+    // Second reconcile call must be strictly idempotent
+    const second = await app.workloadRunner.reconcile();
+    assert.equal(second.length, 0);
+    const pageData2 = await fetch(`${baseUrl}/api/pages/${encodeURIComponent(pgId)}`).then((r) => r.json());
+    assert.equal(
+      pageData2.page.blocks.filter((b) => b.type === "workload_result" && b.workloadId === orphaned.id).length,
+      1
+    );
+  } finally {
+    if (app) await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("cad_render resolves id, project_id, fuzzy title, schematic id, emits print_block SSE, and UI supports live print_block", async () => {
+  assert.equal(resolveProjectId({ type: "cad_render", id: "iphone-16-protective-case" }), "iphone-16-protective-case");
+  assert.equal(resolveProjectId({ type: "cad_render", project_id: "iphone-16-protective-case" }), "iphone-16-protective-case");
+  assert.equal(resolveProjectId({ type: "cad_render", projectId: "tricorder" }), "tricorder");
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-cad-render-"));
+  const calls = [];
+  let app = null;
+
+  const customFetch = async (url, init = {}) => {
+    const method = init.method || "GET";
+    let parsedBody = null;
+    if (typeof init.body === "string") {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {}
+    }
+    calls.push({ url, method, body: parsedBody });
+
+    if (url.endsWith("/cad-studio/api/projects")) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          projects: [
+            {
+              id: "iphone-16-protective-case",
+              title: "iPhone 16 Protective Case",
+              hasBuild: true,
+              bbox: { x: 77.92, y: 152.63, z: 11.65 },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/cad-studio/api/projects/iphone-16-protective-case")) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          project: {
+            id: "iphone-16-protective-case",
+            title: "iPhone 16 Protective Case",
+            metrics: {
+              bbox: { x: 77.92, y: 152.63, z: 11.65 },
+              files: { previewPng: "preview.png", stl: "missing.stl" },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/cad-studio/api/projects/iphone-16-protective-case/files/preview.png")) {
+      return new Response(Buffer.from(TINY_PNG_B64, "base64"), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    }
+    if (url.endsWith("/cad-studio/api/projects/iphone-16-protective-case/circuit")) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          circuit: {
+            title: "Case MagSafe Tag",
+            components: [
+              { id: "c1", label: "NFC Coil" },
+              { id: "c2", label: "Controller" },
+            ],
+            wires: [{ from: "c1", fromPin: "A", to: "c2", toPin: "IN", label: "13.56MHz" }],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.includes("/api/agy/chat")) {
+      const meta = JSON.stringify({
+        transcription: "Show me the iPhone 16 case",
+        memoryOps: [],
+        printBlocks: [{ type: "cad_render", id: "iphone-16-protective-case", title: "iPhone 16 Protective Case" }],
+        proposedWorkload: null,
+        approvalAction: null,
+      });
+      return new Response(
+        JSON.stringify({ ok: true, runId: "run-cad-1", sessionId: "sess-cad-1" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.includes("/api/agy/stream/run-cad-1")) {
+      const meta = JSON.stringify({
+        transcription: "Show me the iPhone 16 case",
+        memoryOps: [],
+        printBlocks: [{ type: "cad_render", id: "iphone-16-protective-case", title: "iPhone 16 Protective Case" }],
+        proposedWorkload: null,
+        approvalAction: null,
+      });
+      return new Response(
+        makeSseStream([
+          { type: "delta", text: "Here is the protective case render from CAD Studio.\n" },
+          { type: "delta", text: `${META_MARKER}${meta}` },
+          { type: "done" },
+        ]),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      );
+    }
+    return makeMockFetch([], {})(url, init);
+  };
+
+  try {
+    app = createRiddlesDiaryApp({
+      port: 0,
+      basePath: "/riddles-diary",
+      nodeId: "test-host",
+      agyHost: "test-host",
+      dataDir,
+      disableMqtt: true,
+      enableWarmWorker: false,
+      reconcileIntervalMs: 0,
+      fetchFn: customFetch,
+    });
+    const info = await app.start();
+    const baseUrl = `http://127.0.0.1:${info.port}/riddles-diary`;
+
+    // 1. cad_render with `id` instead of `projectId` in <<<META>>> materializes, emits print_block SSE, persists, and serves /api/prints/*
+    const sseResp = await fetch(`${baseUrl}/api/turn-stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voiceTranscript: "Show me the iPhone 16 case",
+        surfaceContext: { kind: "diary" },
+      }),
+    });
+    assert.equal(sseResp.status, 200);
+    const events = parseSseEvents(await sseResp.text());
+    const printEv = events.find((e) => e.name === "print_block");
+    assert.ok(printEv, "Expected print_block SSE event when cad_render uses id");
+    assert.equal(printEv.data.block.type, "cad_render");
+    assert.equal(printEv.data.block.projectId, "iphone-16-protective-case");
+    assert.equal(printEv.data.block.caption, "77.92 x 152.63 x 11.65 mm");
+    assert.ok(printEv.data.block.imageFile);
+
+    const doneEv = events.find((e) => e.name === "done");
+    assert.ok(doneEv);
+    assert.equal(doneEv.data.turn.printBlocks.length, 1);
+    assert.equal(doneEv.data.turn.printBlocks[0].imageFile, printEv.data.block.imageFile);
+
+    const printImgRes = await fetch(`${baseUrl}/api/prints/${encodeURIComponent(printEv.data.block.imageFile)}`);
+    assert.equal(printImgRes.status, 200);
+    assert.equal(printImgRes.headers.get("content-type"), "image/png");
+
+    // 2. Fuzzy title-only cad_render lookup & project_id alias & schematic `id` lookup
+    const blocks = await materializePrintBlocks(
+      [
+        { type: "cad_render", project_id: "iphone-16-protective-case" },
+        { type: "cad_render", title: "iPhone 16 Case" },
+        { type: "schematic", id: "iphone-16-protective-case" },
+      ],
+      {
+        store: app.store,
+        cadStudioUrl: "http://127.0.0.1:3500/cad-studio",
+        fetchFn: customFetch,
+      }
+    );
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0].type, "cad_render");
+    assert.equal(blocks[0].projectId, "iphone-16-protective-case");
+    assert.equal(blocks[1].type, "cad_render");
+    assert.equal(blocks[1].projectId, "iphone-16-protective-case");
+    assert.equal(blocks[2].type, "schematic");
+    assert.equal(blocks[2].wires.length, 1);
+
+    // 3. Frontend public/app.js handles print_block SSE, imageBase64 fallback, and caption rendering
+    const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+    assert.ok(appJs.includes('evName === "print_block"'), "app.js must handle print_block SSE event");
+    assert.ok(appJs.includes("b.imageBase64"), "app.js must fall back to imageBase64 when imageFile is absent");
+    assert.ok(appJs.includes("b.caption"), "app.js must render block caption");
+  } finally {
+    if (app) await app.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

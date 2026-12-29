@@ -15,6 +15,7 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -38,7 +39,9 @@ import java.util.Random;
 
 public class InkCanvasView extends View {
     private static final String TAG = "RiddlesDiary";
-    private static final float MIN_POINT_DIST_SQ = 2.25f;
+    private static final float MIN_POINT_DIST_SQ = 1.0f;
+    private static final float MAX_PREDICT_DIST = 22f;
+    private static final long PREDICT_LOOKAHEAD_MS = 12L;
     private static final float DEFAULT_CURSIVE_TEXT_SIZE = 50f;
     private static final float MIN_CURSIVE_TEXT_SIZE = 32f;
     private static final float MAX_CURSIVE_TEXT_SIZE = 132f;
@@ -86,8 +89,16 @@ public class InkCanvasView extends View {
             ys[pointCount] = wy;
             if (pointCount == 0) {
                 worldPath.moveTo(wx, wy);
+            } else if (pointCount == 1) {
+                float mx = (xs[0] + wx) * 0.5f;
+                float my = (ys[0] + wy) * 0.5f;
+                worldPath.lineTo(mx, my);
             } else {
-                worldPath.lineTo(wx, wy);
+                float px = xs[pointCount - 1];
+                float py = ys[pointCount - 1];
+                float mx = (px + wx) * 0.5f;
+                float my = (py + wy) * 0.5f;
+                worldPath.quadTo(px, py, mx, my);
             }
             pointCount++;
             if (wx < minX) minX = wx;
@@ -95,6 +106,12 @@ public class InkCanvasView extends View {
             if (wx > maxX) maxX = wx;
             if (wy > maxY) maxY = wy;
             return true;
+        }
+
+        void finishPath() {
+            if (pointCount >= 2) {
+                worldPath.lineTo(xs[pointCount - 1], ys[pointCount - 1]);
+            }
         }
 
         float lastX() {
@@ -151,6 +168,7 @@ public class InkCanvasView extends View {
                     }
                 }
             }
+            s.finishPath();
             return s.pointCount > 0 ? s : null;
         }
     }
@@ -166,6 +184,7 @@ public class InkCanvasView extends View {
         int revealedWords = 0;
         JSONObject json = null;
         Bitmap image = null;
+        String cachedImageBase64 = null;
         String caption = "";
 
         StaticLayout cachedLayout = null;
@@ -236,6 +255,7 @@ public class InkCanvasView extends View {
                 view.handler.postDelayed(this, baseDelay + pause);
             } else {
                 view.revealTask = null;
+                view.scheduleResumeRawDrawing(180L);
             }
         }
 
@@ -312,13 +332,139 @@ public class InkCanvasView extends View {
     private final RectF strokeBoundsScreenF = new RectF();
     private boolean hasBounds = false;
 
+    private final float[] predHistX = new float[3];
+    private final float[] predHistY = new float[3];
+    private final long[] predHistT = new long[3];
+    private int predHistCount = 0;
+    private boolean predActive = false;
+    private float predWorldX = 0f;
+    private float predWorldY = 0f;
+
+    private static final int LATENCY_CAP = 120;
+    private final long[] inputLagSamples = new long[LATENCY_CAP];
+    private final long[] drawMicrosSamples = new long[LATENCY_CAP];
+    private int latencyCursor = 0;
+    private int latencyCount = 0;
+
     private Listener listener;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private RevealRunnable revealTask;
+    private Runnable resumeRawDrawRunnable = null;
+    private float rawPrevTouchX = 0f;
+    private float rawPrevTouchY = 0f;
+    private boolean rawTrackingActive = false;
+    private boolean pendingRawVerify = false;
+    private long pendingRawVerifyDownMs = 0L;
+
+    private boolean shouldSuppressHwuiInvalidate() {
+        if (pendingRawVerify) return true;
+        if (epdHelper.isTouchHelperActive()) {
+            return epdHelper.hasRecentRawEvent(400L);
+        }
+        return epdHelper.isRawScribbleActive();
+    }
+
+    private static final class CanvasRawStrokeListener implements BooxEpdHelper.RawStrokeListener {
+        private final InkCanvasView view;
+
+        CanvasRawStrokeListener(InkCanvasView view) {
+            this.view = view;
+        }
+
+        @Override
+        public void onRawStrokeBegin(float x, float y, float pressure, long ts) {
+            view.handler.post(() -> {
+                view.cancelScheduledRawResume();
+                view.pendingRawVerify = false;
+                view.pendingRawVerifyDownMs = 0L;
+                view.activeStroke = null;
+                view.resetPrediction();
+                view.rawPrevTouchX = x;
+                view.rawPrevTouchY = y;
+                view.rawTrackingActive = true;
+                view.expandScreenBounds(x, y);
+                if (view.listener != null) view.listener.onPenDown();
+            });
+        }
+
+        @Override
+        public void onRawStrokeMove(float x, float y, float pressure, long ts) {
+            view.handler.post(() -> {
+                if (view.rawTrackingActive) {
+                    float dx = x - view.rawPrevTouchX;
+                    float dy = y - view.rawPrevTouchY;
+                    view.pathLenSinceCheck += (float) Math.sqrt(dx * dx + dy * dy);
+                }
+                view.rawPrevTouchX = x;
+                view.rawPrevTouchY = y;
+                view.rawTrackingActive = true;
+                view.expandScreenBounds(x, y);
+            });
+        }
+
+        @Override
+        public void onRawStrokeComplete(List<float[]> pts, float avgPressure) {
+            view.handler.post(() -> {
+                view.rawTrackingActive = false;
+                if (pts == null || pts.isEmpty()) return;
+                float clampedP = avgPressure > 0 ? Math.max(0.35f, Math.min(1.8f, avgPressure * 1.4f)) : 1.0f;
+                float w = view.baseWidth * clampedP;
+                Stroke s = new Stroke(view.currentColor, w);
+                for (int i = 0; i < pts.size(); i++) {
+                    float[] pt = pts.get(i);
+                    float wx = pt[0];
+                    float wy = pt[1] + view.scrollY;
+                    s.addPoint(wx, wy, i == 0 || i == pts.size() - 1);
+                    view.expandScreenBounds(pt[0], pt[1]);
+                }
+                s.finishPath();
+                if (s.pointCount > 0) {
+                    view.ensureInkCache(view.getWidth(), view.getHeight());
+                    view.strokes.add(s);
+                    view.strokesSinceCheck += 1;
+                    view.commitStrokeToInkCache(s);
+                }
+                if (view.listener != null) {
+                    view.listener.onPenUp(view.strokesSinceCheck, view.pathLenSinceCheck, view.getStrokeBoundsRect());
+                }
+            });
+        }
+
+        @Override
+        public void onRawErasePoints(List<float[]> pts) {
+            view.handler.post(() -> {
+                view.rawTrackingActive = false;
+                if (pts == null || pts.isEmpty()) return;
+                view.epdHelper.pauseRawDrawing();
+                boolean changed = false;
+                for (float[] pt : pts) {
+                    Iterator<Stroke> it = view.strokes.iterator();
+                    while (it.hasNext()) {
+                        if (it.next().hitsPoint(pt[0], pt[1] + view.scrollY, 26f)) {
+                            it.remove();
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) {
+                    view.inkCacheDirty = true;
+                    view.invalidate();
+                }
+                view.scheduleResumeRawDrawing(350L);
+            });
+        }
+    }
+
+    private final BooxEpdHelper.RawStrokeListener rawStrokeListener = new CanvasRawStrokeListener(this);
 
     public InkCanvasView(Context context) {
         super(context);
         epdHelper.init(context);
+        epdHelper.setStateListener(() -> {
+            if (!epdHelper.isRawScribbleActive()) {
+                invalidate();
+            }
+        });
 
         inkPaint.setStyle(Paint.Style.STROKE);
         inkPaint.setStrokeCap(Paint.Cap.ROUND);
@@ -422,6 +568,12 @@ public class InkCanvasView extends View {
 
     public void setEraserMode(boolean eraser) {
         this.eraserMode = eraser;
+        if (eraser) {
+            cancelScheduledRawResume();
+            epdHelper.pauseRawDrawing();
+        } else {
+            scheduleResumeRawDrawing(80L);
+        }
     }
 
     public boolean isEraserMode() {
@@ -431,6 +583,8 @@ public class InkCanvasView extends View {
     public void setInkColor(int color) {
         this.currentColor = color;
         this.eraserMode = false;
+        epdHelper.updateBrush(color, baseWidth);
+        scheduleResumeRawDrawing(80L);
     }
 
     public void setAllowFingerDraw(boolean allow) {
@@ -444,10 +598,42 @@ public class InkCanvasView extends View {
     public void setBooxEpdConfig(boolean fastRefresh, boolean rawDrawing) {
         epdHelper.setFastRefreshEnabled(fastRefresh);
         epdHelper.setRawDrawingEnabled(rawDrawing);
+        if (rawDrawing && getWidth() > 0 && getHeight() > 0) {
+            scheduleResumeRawDrawing(80L);
+        }
     }
 
     public void restoreEpdNormalMode() {
+        cancelScheduledRawResume();
         epdHelper.restoreNormalMode(this);
+    }
+
+    public void pauseRawDrawing() {
+        cancelScheduledRawResume();
+        epdHelper.pauseRawDrawing();
+    }
+
+    public void resumeRawDrawing() {
+        scheduleResumeRawDrawing(40L);
+    }
+
+    private void cancelScheduledRawResume() {
+        if (resumeRawDrawRunnable != null) {
+            handler.removeCallbacks(resumeRawDrawRunnable);
+            resumeRawDrawRunnable = null;
+        }
+    }
+
+    private void scheduleResumeRawDrawing(long delayMs) {
+        if (!epdHelper.isOnyxDevice() || eraserMode) return;
+        cancelScheduledRawResume();
+        resumeRawDrawRunnable = () -> {
+            resumeRawDrawRunnable = null;
+            if (!eraserMode && !twoFingerScrolling && getWidth() > 0 && getHeight() > 0 && isAttachedToWindow()) {
+                epdHelper.resumeRawDrawing(InkCanvasView.this, currentColor, baseWidth, rawStrokeListener);
+            }
+        };
+        handler.postDelayed(resumeRawDrawRunnable, delayMs);
     }
 
     public float getMeasuredStrokeHeightPx() {
@@ -459,9 +645,11 @@ public class InkCanvasView extends View {
     }
 
     public void scrollByDelta(float dy) {
+        epdHelper.pauseRawDrawing();
         scrollY = Math.max(0f, scrollY + dy);
         inkCacheDirty = true;
         invalidate();
+        scheduleResumeRawDrawing(280L);
     }
 
     public void resetPendingCheckCounters() {
@@ -472,6 +660,32 @@ public class InkCanvasView extends View {
 
     public int getStrokeCountSinceCheck() {
         return strokesSinceCheck;
+    }
+
+    public boolean isStreamActive() {
+        return streamActive;
+    }
+
+    public String getEpdDiagnostics() {
+        return epdHelper.getDiagnosticsSummary();
+    }
+
+    public String getPenLatencySummary() {
+        if (latencyCount == 0) {
+            return "no samples yet";
+        }
+        long[] lagCopy = Arrays.copyOf(inputLagSamples, latencyCount);
+        long[] drawCopy = Arrays.copyOf(drawMicrosSamples, latencyCount);
+        Arrays.sort(lagCopy);
+        Arrays.sort(drawCopy);
+        int p50Idx = Math.min(latencyCount - 1, (latencyCount - 1) / 2);
+        return String.format(
+                Locale.US,
+                "in=%dms draw=%.2fms (n=%d)",
+                lagCopy[p50Idx],
+                drawCopy[p50Idx] / 1000.0,
+                latencyCount
+        );
     }
 
     public Rect getStrokeBoundsRect() {
@@ -492,6 +706,7 @@ public class InkCanvasView extends View {
         activeStreamBlock = null;
         streamRawBuffer.setLength(0);
         activeStroke = null;
+        resetPrediction();
         strokes.clear();
         strokeCountAtLastReply = 0;
         lastMeasuredStrokeHeightPx = 0f;
@@ -504,6 +719,7 @@ public class InkCanvasView extends View {
         inkCacheDirty = true;
         resetPendingCheckCounters();
         invalidate();
+        scheduleResumeRawDrawing(180L);
     }
 
     private float getContentBottomWorldY() {
@@ -707,6 +923,7 @@ public class InkCanvasView extends View {
                     if (bmp != null) {
                         PrintedBlock ib = new PrintedBlock(bType, streamCursorY);
                         ib.image = bmp;
+                        ib.cachedImageBase64 = b64;
                         ib.caption = obj.optString("caption", obj.optString("title", ""));
                         float scale = Math.min(1f, availW / Math.max(1, bmp.getWidth()));
                         ib.height = bmp.getHeight() * scale + (ib.caption.isEmpty() ? 20f : 52f);
@@ -893,10 +1110,17 @@ public class InkCanvasView extends View {
                 bo.put("caption", b.caption);
                 if (b.json != null) bo.put("json", b.json);
                 if (b.image != null && !b.image.isRecycled()) {
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    b.image.compress(Bitmap.CompressFormat.PNG, 85, bos);
-                    if (bos.size() < 260000) {
-                        bo.put("imageBase64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+                    if (b.cachedImageBase64 != null && !b.cachedImageBase64.isEmpty()) {
+                        if (b.cachedImageBase64.length() < 360000) {
+                            bo.put("imageBase64", b.cachedImageBase64);
+                        }
+                    } else {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        b.image.compress(Bitmap.CompressFormat.PNG, 85, bos);
+                        if (bos.size() < 260000) {
+                            b.cachedImageBase64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+                            bo.put("imageBase64", b.cachedImageBase64);
+                        }
                     }
                 }
                 bArr.put(bo);
@@ -965,6 +1189,7 @@ public class InkCanvasView extends View {
                     try {
                         byte[] raw = Base64.decode(b64, Base64.DEFAULT);
                         pb.image = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                        pb.cachedImageBase64 = b64;
                     } catch (Throwable ignored) {
                     }
                 }
@@ -976,6 +1201,19 @@ public class InkCanvasView extends View {
         }
         inkCacheDirty = true;
         invalidate();
+        scheduleResumeRawDrawing(180L);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (epdHelper.isOnyxDevice() && getWidth() > 0 && getHeight() > 0 && isAttachedToWindow()) {
+            if (!epdHelper.isTouchHelperAttached()) {
+                post(() -> epdHelper.attachTouchHelper(InkCanvasView.this, currentColor, baseWidth, rawStrokeListener));
+            } else if (changed) {
+                epdHelper.updateLimitRect(this);
+            }
+        }
     }
 
     @Override
@@ -985,13 +1223,18 @@ public class InkCanvasView extends View {
             releaseInkCache();
             releaseParchmentBg();
             inkCacheDirty = true;
+            if (w > 0 && h > 0 && epdHelper.isTouchHelperAttached()) {
+                epdHelper.updateLimitRect(this);
+            }
         }
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        cancelScheduledRawResume();
         stopReveal();
         epdHelper.restoreNormalMode(this);
+        epdHelper.detachTouchHelper();
         releaseInkCache();
         releaseParchmentBg();
         super.onDetachedFromWindow();
@@ -1085,34 +1328,98 @@ public class InkCanvasView extends View {
                 inkPaint.setStrokeWidth(s.width);
                 inkCacheCanvas.drawPath(s.worldPath, inkPaint);
             }
-            if (activeStroke != null) {
-                inkPaint.setColor(activeStroke.color);
-                inkPaint.setStrokeWidth(activeStroke.width);
-                inkCacheCanvas.drawPath(activeStroke.worldPath, inkPaint);
-            }
             inkCacheCanvas.restore();
             inkCacheDirty = false;
         }
     }
 
-    private void drawIncrementalPointOrSegment(float prevWx, float prevWy, float wx, float wy, int color, float width, boolean isFirst) {
+    private void commitStrokeToInkCache(Stroke s) {
+        if (s == null || s.pointCount == 0) return;
         if (inkCacheBitmap == null || inkCacheBitmap.isRecycled() || inkCacheCanvas == null || inkCacheDirty) {
             return;
         }
-        inkPaint.setColor(color);
-        inkPaint.setStrokeWidth(width);
-        float sx1 = wx;
-        float sy1 = wy - scrollY;
-        if (isFirst) {
-            inkCacheCanvas.drawPoint(sx1, sy1, inkPaint);
+        inkCacheCanvas.save();
+        inkCacheCanvas.translate(0f, -scrollY);
+        inkPaint.setColor(s.color);
+        inkPaint.setStrokeWidth(s.width);
+        if (s.pointCount == 1) {
+            inkCacheCanvas.drawPoint(s.xs[0], s.ys[0], inkPaint);
         } else {
-            inkCacheCanvas.drawLine(prevWx, prevWy - scrollY, sx1, sy1, inkPaint);
+            inkCacheCanvas.drawPath(s.worldPath, inkPaint);
         }
+        inkCacheCanvas.restore();
+    }
+
+    private void resetPrediction() {
+        predHistCount = 0;
+        predActive = false;
+    }
+
+    private void pushPredictionSample(float wx, float wy, long tMs) {
+        if (predHistCount < 3) {
+            predHistX[predHistCount] = wx;
+            predHistY[predHistCount] = wy;
+            predHistT[predHistCount] = tMs;
+            predHistCount++;
+        } else {
+            predHistX[0] = predHistX[1];
+            predHistY[0] = predHistY[1];
+            predHistT[0] = predHistT[1];
+            predHistX[1] = predHistX[2];
+            predHistY[1] = predHistY[2];
+            predHistT[1] = predHistT[2];
+            predHistX[2] = wx;
+            predHistY[2] = wy;
+            predHistT[2] = tMs;
+        }
+        predActive = false;
+        if (predHistCount < 2) return;
+        int iLast = predHistCount - 1;
+        int iPrev = predHistCount - 2;
+        long dt1 = Math.max(1L, predHistT[iLast] - predHistT[iPrev]);
+        float vx1 = (predHistX[iLast] - predHistX[iPrev]) / dt1;
+        float vy1 = (predHistY[iLast] - predHistY[iPrev]) / dt1;
+        float speed1 = (float) Math.hypot(vx1, vy1);
+        if (speed1 < 0.04f) return;
+
+        float damping = 1.0f;
+        if (predHistCount >= 3) {
+            long dt0 = Math.max(1L, predHistT[1] - predHistT[0]);
+            float vx0 = (predHistX[1] - predHistX[0]) / dt0;
+            float vy0 = (predHistY[1] - predHistY[0]) / dt0;
+            float speed0 = (float) Math.hypot(vx0, vy0);
+            if (speed0 > 0.01f) {
+                float cosTheta = Math.max(-1f, Math.min(1f, (vx0 * vx1 + vy0 * vy1) / (speed0 * speed1)));
+                if (cosTheta <= 0.35f) return;
+                damping = Math.max(0.15f, Math.min(1.0f, (cosTheta - 0.35f) / 0.65f));
+            }
+        }
+
+        float dx = vx1 * PREDICT_LOOKAHEAD_MS * damping;
+        float dy = vy1 * PREDICT_LOOKAHEAD_MS * damping;
+        float dist = (float) Math.hypot(dx, dy);
+        if (dist < 0.75f) return;
+        if (dist > MAX_PREDICT_DIST) {
+            float scale = MAX_PREDICT_DIST / dist;
+            dx *= scale;
+            dy *= scale;
+        }
+        predWorldX = Math.max(0f, Math.min(Math.max(1, getWidth()), wx + dx));
+        predWorldY = Math.max(scrollY, wy + dy);
+        predActive = true;
+    }
+
+    private void recordLatencySample(long inputLagMs, long drawMicros) {
+        inputLagSamples[latencyCursor] = Math.max(0L, inputLagMs);
+        drawMicrosSamples[latencyCursor] = Math.max(0L, drawMicros);
+        latencyCursor = (latencyCursor + 1) % LATENCY_CAP;
+        if (latencyCount < LATENCY_CAP) latencyCount++;
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        long t0 = System.nanoTime();
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
@@ -1123,6 +1430,10 @@ public class InkCanvasView extends View {
             drawPaperBackground(canvas, w, h, clipRect);
         }
         drawPrintedAndInk(canvas, w, h, clipRect, false);
+        if (activeStroke != null) {
+            long drawMicros = (System.nanoTime() - t0) / 1000L;
+            drawMicrosSamples[(latencyCursor + LATENCY_CAP - 1) % LATENCY_CAP] = Math.max(0L, drawMicros);
+        }
     }
 
     private void drawPaperBackground(Canvas canvas, int w, int h, Rect clip) {
@@ -1250,6 +1561,21 @@ public class InkCanvasView extends View {
             ensureInkCache(w, h);
             if (inkCacheBitmap != null && !inkCacheBitmap.isRecycled()) {
                 canvas.drawBitmap(inkCacheBitmap, clip, clip, null);
+            }
+            if (activeStroke != null && activeStroke.pointCount > 0) {
+                canvas.save();
+                canvas.translate(0f, -scrollY);
+                inkPaint.setColor(activeStroke.color);
+                inkPaint.setStrokeWidth(activeStroke.width);
+                if (activeStroke.pointCount == 1) {
+                    canvas.drawPoint(activeStroke.xs[0], activeStroke.ys[0], inkPaint);
+                } else {
+                    canvas.drawPath(activeStroke.worldPath, inkPaint);
+                }
+                if (predActive) {
+                    canvas.drawLine(activeStroke.lastX(), activeStroke.lastY(), predWorldX, predWorldY, inkPaint);
+                }
+                canvas.restore();
             }
         }
     }
@@ -1395,9 +1721,10 @@ public class InkCanvasView extends View {
             int action = ev.getActionMasked();
             float avgY = (ev.getY(0) + ev.getY(1)) * 0.5f;
             if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                epdHelper.pauseRawDrawing();
                 if (activeStroke != null) {
                     activeStroke = null;
-                    inkCacheDirty = true;
+                    resetPrediction();
                     epdHelper.restoreNormalMode(this);
                     invalidate();
                 }
@@ -1411,12 +1738,14 @@ public class InkCanvasView extends View {
                 return true;
             } else if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
                 twoFingerScrolling = false;
+                scheduleResumeRawDrawing(260L);
                 return true;
             }
         }
         if (twoFingerScrolling) {
             if (ev.getActionMasked() == MotionEvent.ACTION_UP || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                 twoFingerScrolling = false;
+                scheduleResumeRawDrawing(260L);
             }
             return true;
         }
@@ -1436,12 +1765,19 @@ public class InkCanvasView extends View {
         }
 
         boolean useEraser = eraserMode || toolType == MotionEvent.TOOL_TYPE_ERASER;
+        if (isStylus && !useEraser && epdHelper.hasRecentRawEvent(400L)) {
+            // Onyx TouchHelper is verified live and already rendering/capturing raw stylus points
+            pendingRawVerify = false;
+            pendingRawVerifyDownMs = 0L;
+            return true;
+        }
         float sx = ev.getX();
         float sy = ev.getY();
         float wx = sx;
         float wy = sy + scrollY;
 
         if (useEraser) {
+            pendingRawVerify = false;
             if (ev.getActionMasked() == MotionEvent.ACTION_DOWN && listener != null) {
                 listener.onPenDown();
             }
@@ -1450,48 +1786,79 @@ public class InkCanvasView extends View {
         }
 
         float pressure = ev.getPressure() > 0 ? Math.max(0.35f, Math.min(1.8f, ev.getPressure() * 1.4f)) : 1.0f;
+        long evTime = ev.getEventTime();
 
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                requestUnbufferedDispatch(ev);
+                if (revealTask != null) stopReveal();
                 if (listener != null) listener.onPenDown();
+                if (isStylus && epdHelper.isTouchHelperActive()) {
+                    pendingRawVerify = true;
+                    pendingRawVerifyDownMs = SystemClock.uptimeMillis();
+                } else {
+                    pendingRawVerify = false;
+                    pendingRawVerifyDownMs = 0L;
+                }
                 float w = baseWidth * pressure;
                 ensureInkCache(getWidth(), getHeight());
+                resetPrediction();
                 activeStroke = new Stroke(currentColor, w);
                 activeStroke.addPoint(wx, wy, true);
-                drawIncrementalPointOrSegment(wx, wy, wx, wy, currentColor, w, true);
-                epdHelper.beginStylusDraw(this, sx, sy, pressure, currentColor, w);
+                pushPredictionSample(wx, wy, evTime);
+                epdHelper.beginStylusDraw(this, sx, sy, pressure, currentColor, w, evTime);
+                recordLatencySample(SystemClock.uptimeMillis() - evTime, 0L);
                 lastTouchX = sx;
                 lastTouchY = sy;
                 expandScreenBounds(sx, sy);
-                int pad = (int) Math.ceil(w + 8f);
-                invalidate(
-                        Math.max(0, (int) sx - pad),
-                        Math.max(0, (int) sy - pad),
-                        Math.min(Math.max(1, getWidth()), (int) sx + pad),
-                        Math.min(Math.max(1, getHeight()), (int) sy + pad)
-                );
+                if (!shouldSuppressHwuiInvalidate()) {
+                    int pad = (int) Math.ceil(w + 8f);
+                    invalidate(
+                            Math.max(0, (int) sx - pad),
+                            Math.max(0, (int) sy - pad),
+                            Math.min(Math.max(1, getWidth()), (int) sx + pad),
+                            Math.min(Math.max(1, getHeight()), (int) sy + pad)
+                    );
+                }
                 return true;
             }
 
             case MotionEvent.ACTION_MOVE: {
+                if (pendingRawVerify) {
+                    if (epdHelper.hasRecentRawEvent(400L)) {
+                        pendingRawVerify = false;
+                        pendingRawVerifyDownMs = 0L;
+                        activeStroke = null;
+                        resetPrediction();
+                        return true;
+                    }
+                    if ((SystemClock.uptimeMillis() - pendingRawVerifyDownMs) >= 25L) {
+                        pendingRawVerify = false;
+                        pendingRawVerifyDownMs = 0L;
+                        epdHelper.abortTouchHelperAndUnfreeze(this, "no raw callback within 25ms");
+                    }
+                }
                 if (activeStroke == null) return true;
-                int pad = (int) Math.ceil(activeStroke.width + 8f);
+                int pad = (int) Math.ceil(activeStroke.width + MAX_PREDICT_DIST + 8f);
                 dirtyRect.set(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE);
                 boolean drewAny = false;
                 int hist = ev.getHistorySize();
                 for (int i = 0; i < hist; i++) {
                     float hx = ev.getHistoricalX(i);
                     float hy = ev.getHistoricalY(i);
+                    long ht = ev.getHistoricalEventTime(i);
+                    float rawHp = ev.getHistoricalPressure(i);
+                    float hp = rawHp > 0 ? Math.max(0.35f, Math.min(1.8f, rawHp * 1.4f)) : pressure;
                     float hwx = hx;
                     float hwy = hy + scrollY;
                     float prevWx = activeStroke.lastX();
                     float prevWy = activeStroke.lastY();
                     if (activeStroke.addPoint(hwx, hwy, false)) {
-                        drawIncrementalPointOrSegment(prevWx, prevWy, hwx, hwy, activeStroke.color, activeStroke.width, false);
+                        pushPredictionSample(hwx, hwy, ht);
                         expandDirty(prevWx, prevWy - scrollY, hx, hy, pad);
                         drewAny = true;
                     }
-                    epdHelper.onStylusMove(this, hx, hy, pressure, activeStroke.width);
+                    epdHelper.onStylusMove(this, hx, hy, hp, activeStroke.width, ht);
                     float dx = hx - lastTouchX;
                     float dy = hy - lastTouchY;
                     pathLenSinceCheck += (float) Math.sqrt(dx * dx + dy * dy);
@@ -1502,18 +1869,22 @@ public class InkCanvasView extends View {
                 float prevWx = activeStroke.lastX();
                 float prevWy = activeStroke.lastY();
                 if (activeStroke.addPoint(wx, wy, false)) {
-                    drawIncrementalPointOrSegment(prevWx, prevWy, wx, wy, activeStroke.color, activeStroke.width, false);
+                    pushPredictionSample(wx, wy, evTime);
                     expandDirty(prevWx, prevWy - scrollY, sx, sy, pad);
+                    if (predActive) {
+                        expandDirty(sx, sy, predWorldX, predWorldY - scrollY, pad);
+                    }
                     drewAny = true;
                 }
-                epdHelper.onStylusMove(this, sx, sy, pressure, activeStroke.width);
+                epdHelper.onStylusMove(this, sx, sy, pressure, activeStroke.width, evTime);
+                recordLatencySample(SystemClock.uptimeMillis() - evTime, 0L);
                 float dx = sx - lastTouchX;
                 float dy = sy - lastTouchY;
                 pathLenSinceCheck += (float) Math.sqrt(dx * dx + dy * dy);
                 expandScreenBounds(sx, sy);
                 lastTouchX = sx;
                 lastTouchY = sy;
-                if (drewAny && dirtyRect.left <= dirtyRect.right) {
+                if (drewAny && dirtyRect.left <= dirtyRect.right && !shouldSuppressHwuiInvalidate()) {
                     invalidate(dirtyRect);
                 }
                 return true;
@@ -1521,29 +1892,47 @@ public class InkCanvasView extends View {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                if (pendingRawVerify) {
+                    pendingRawVerify = false;
+                    pendingRawVerifyDownMs = 0L;
+                    if (epdHelper.hasRecentRawEvent(400L)) {
+                        activeStroke = null;
+                        resetPrediction();
+                        return true;
+                    }
+                    epdHelper.abortTouchHelperAndUnfreeze(this, "no raw callback before ACTION_UP");
+                }
                 if (activeStroke != null) {
                     float prevWx = activeStroke.lastX();
                     float prevWy = activeStroke.lastY();
                     float w = activeStroke.width;
-                    int pad = (int) Math.ceil(w + 8f);
-                    if (activeStroke.addPoint(wx, wy, true)) {
-                        drawIncrementalPointOrSegment(prevWx, prevWy, wx, wy, activeStroke.color, w, false);
-                    }
-                    epdHelper.endStylusDraw(this, sx, sy, pressure, w);
-                    strokes.add(activeStroke);
+                    int pad = (int) Math.ceil(w + MAX_PREDICT_DIST + 8f);
+                    activeStroke.addPoint(wx, wy, true);
+                    activeStroke.finishPath();
+                    resetPrediction();
+                    epdHelper.endStylusDraw(this, sx, sy, pressure, w, evTime);
+                    Stroke finished = activeStroke;
+                    strokes.add(finished);
                     strokesSinceCheck += 1;
                     activeStroke = null;
-                    invalidate(
-                            Math.max(0, (int) Math.min(prevWx, sx) - pad),
-                            Math.max(0, (int) Math.min(prevWy - scrollY, sy) - pad),
-                            Math.min(Math.max(1, getWidth()), (int) Math.max(prevWx, sx) + pad),
-                            Math.min(Math.max(1, getHeight()), (int) Math.max(prevWy - scrollY, sy) + pad)
-                    );
+                    commitStrokeToInkCache(finished);
+                    if (!shouldSuppressHwuiInvalidate()) {
+                        invalidate(
+                                Math.max(0, (int) Math.min(prevWx, sx) - pad),
+                                Math.max(0, (int) Math.min(prevWy - scrollY, sy) - pad),
+                                Math.min(Math.max(1, getWidth()), (int) Math.max(prevWx, sx) + pad),
+                                Math.min(Math.max(1, getHeight()), (int) Math.max(prevWy - scrollY, sy) + pad)
+                        );
+                    }
                 } else {
-                    epdHelper.endStylusDraw(this, sx, sy, pressure, baseWidth);
+                    resetPrediction();
+                    epdHelper.endStylusDraw(this, sx, sy, pressure, baseWidth, evTime);
                 }
                 if (listener != null) {
                     listener.onPenUp(strokesSinceCheck, pathLenSinceCheck, getStrokeBoundsRect());
+                }
+                if (isStylus && !useEraser && epdHelper.isOnyxDevice() && !epdHelper.isTouchHelperActive()) {
+                    scheduleResumeRawDrawing(120L);
                 }
                 return true;
             }

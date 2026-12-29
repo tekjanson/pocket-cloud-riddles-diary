@@ -25,6 +25,7 @@ import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
@@ -85,6 +86,8 @@ public class OverlayService extends Service {
     private ApiClient.CancelToken inFlightCall = null;
     private ApiClient.CancelToken eventStreamToken = null;
     private Runnable idleTimerRunnable = null;
+    private Runnable debouncedSaveRunnable = null;
+    private String lastStatusText = "";
     private JSONObject lastSurfaceContext = new JSONObject();
 
     private final List<JSONObject> currentPages = new ArrayList<>();
@@ -267,16 +270,19 @@ public class OverlayService extends Service {
         styleBtn(paperBtn, diaryMode);
         paperBtn.setText(diaryMode ? "Diary*" : "Overlay");
         refreshSurfaceContextPill();
+        overlayParams.flags = buildOverlayWindowFlags(diaryMode);
 
         if (!overlayOpen && overlayRoot.getParent() == null) {
             try {
                 windowManager.addView(overlayRoot, overlayParams);
                 overlayOpen = true;
+                if (diaryMode) overlayRoot.requestFocus();
             } catch (Throwable t) {
                 Log.e(TAG, "openOverlay addView failed", t);
             }
         } else {
             overlayOpen = true;
+            applyOverlayWindowFlags(diaryMode);
         }
         if (quillBubble != null) {
             quillBubble.setVisibility(View.GONE);
@@ -284,6 +290,7 @@ public class OverlayService extends Service {
 
         // Instant local restore + warm backend worker + SSE listener
         restoreCachedActivePage();
+        inkCanvasView.resumeRawDrawing();
         syncNotebookOrSurfaceWithBackend(diaryMode);
         startEventStream();
     }
@@ -297,6 +304,7 @@ public class OverlayService extends Service {
         stopEventStream();
         hideBookshelf();
         if (inkCanvasView != null) {
+            inkCanvasView.pauseRawDrawing();
             inkCanvasView.restoreEpdNormalMode();
         }
         if (overlayRoot != null && overlayRoot.getParent() != null) {
@@ -312,10 +320,56 @@ public class OverlayService extends Service {
         }
     }
 
+    private static final class OverlayBackKeyListener implements View.OnKeyListener {
+        private final OverlayService service;
+
+        OverlayBackKeyListener(OverlayService service) {
+            this.service = service;
+        }
+
+        @Override
+        public boolean onKey(View v, int keyCode, KeyEvent event) {
+            if (keyCode == KeyEvent.KEYCODE_BACK && event != null && event.getAction() == KeyEvent.ACTION_UP) {
+                if (service.bookshelfDrawer != null && service.bookshelfDrawer.getVisibility() == View.VISIBLE) {
+                    service.hideBookshelf();
+                } else {
+                    service.closeOverlay();
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private int buildOverlayWindowFlags(boolean diaryMode) {
+        int flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        if (!diaryMode) {
+            flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        }
+        return flags;
+    }
+
+    private void applyOverlayWindowFlags(boolean diaryMode) {
+        if (overlayParams == null) return;
+        int targetFlags = buildOverlayWindowFlags(diaryMode);
+        if (overlayParams.flags == targetFlags) return;
+        overlayParams.flags = targetFlags;
+        if (overlayRoot != null && overlayRoot.getParent() != null) {
+            try {
+                windowManager.updateViewLayout(overlayRoot, overlayParams);
+                if (diaryMode) overlayRoot.requestFocus();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void buildOverlayView() {
         overlayRoot = new LinearLayout(this);
         overlayRoot.setOrientation(LinearLayout.VERTICAL);
         overlayRoot.setBackgroundColor(Color.TRANSPARENT);
+        overlayRoot.setFocusableInTouchMode(true);
+        overlayRoot.setOnKeyListener(new OverlayBackKeyListener(this));
 
         canvasHolder = new FrameLayout(this);
         inkCanvasView = new InkCanvasView(this);
@@ -443,6 +497,7 @@ public class OverlayService extends Service {
             styleBtn(paperBtn, next);
             paperBtn.setText(next ? "Diary*" : "Overlay");
             refreshSurfaceContextPill();
+            applyOverlayWindowFlags(next);
             syncNotebookOrSurfaceWithBackend(next);
             setStatus(next ? "Diary parchment" : "Screen overlay");
         });
@@ -506,7 +561,7 @@ public class OverlayService extends Service {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 overlayWindowType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                buildOverlayWindowFlags(true),
                 PixelFormat.TRANSLUCENT
         );
     }
@@ -523,11 +578,42 @@ public class OverlayService extends Service {
     }
 
     private void saveCurrentPageLocally() {
+        if (debouncedSaveRunnable != null) {
+            handler.removeCallbacks(debouncedSaveRunnable);
+            debouncedSaveRunnable = null;
+        }
         if (inkCanvasView == null || sessionState == null) return;
         if (sessionState.pageId != null && !sessionState.pageId.isEmpty()) {
             PageCacheStore.savePageJson(this, sessionState.pageId, inkCanvasView.exportPageStateJson());
         }
         PageCacheStore.saveSessionState(this, sessionState);
+    }
+
+    private void cancelDebouncedLocalSave() {
+        if (debouncedSaveRunnable != null) {
+            handler.removeCallbacks(debouncedSaveRunnable);
+            debouncedSaveRunnable = null;
+        }
+    }
+
+    private void scheduleDebouncedLocalSave(long delayMs) {
+        cancelDebouncedLocalSave();
+        debouncedSaveRunnable = () -> {
+            debouncedSaveRunnable = null;
+            if (inkCanvasView == null || sessionState == null) return;
+            final String pageId = sessionState.pageId;
+            if (pageId == null || pageId.isEmpty()) return;
+            final JSONObject pageJson = inkCanvasView.exportPageStateJson();
+            final PageCacheStore.SessionState stateSnap = sessionState;
+            executor.execute(() -> {
+                try {
+                    PageCacheStore.savePageJson(OverlayService.this, pageId, pageJson);
+                    PageCacheStore.saveSessionState(OverlayService.this, stateSnap);
+                } catch (Throwable ignored) {
+                }
+            });
+        };
+        handler.postDelayed(debouncedSaveRunnable, delayMs);
     }
 
     private void syncCurrentPageToServerAsync() {
@@ -740,6 +826,9 @@ public class OverlayService extends Service {
             hideBookshelf();
             return;
         }
+        if (inkCanvasView != null) {
+            inkCanvasView.pauseRawDrawing();
+        }
         bookshelfDrawer.setVisibility(View.VISIBLE);
         renderBookshelfLoading();
         executor.execute(() -> {
@@ -755,6 +844,9 @@ public class OverlayService extends Service {
     private void hideBookshelf() {
         if (bookshelfDrawer != null) {
             bookshelfDrawer.setVisibility(View.GONE);
+        }
+        if (inkCanvasView != null && overlayOpen) {
+            inkCanvasView.resumeRawDrawing();
         }
     }
 
@@ -1073,6 +1165,7 @@ public class OverlayService extends Service {
         }
         cancelPendingPipeline();
         if (inkCanvasView != null) {
+            inkCanvasView.pauseRawDrawing();
             inkCanvasView.restoreEpdNormalMode();
         }
         stylePrimaryBtn(micBtn, "⏹ Send", Color.rgb(156, 28, 28), true);
@@ -1223,8 +1316,17 @@ public class OverlayService extends Service {
     }
 
     private void setStatus(String msg) {
+        final String safeMsg = msg != null ? msg : "";
+        if (safeMsg.equals(lastStatusText)) {
+            return;
+        }
+        lastStatusText = safeMsg;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (statusPill != null) statusPill.setText(safeMsg);
+            return;
+        }
         handler.post(() -> {
-            if (statusPill != null) statusPill.setText(msg);
+            if (statusPill != null) statusPill.setText(safeMsg);
         });
     }
 
@@ -1279,7 +1381,7 @@ public class OverlayService extends Service {
             inFlightCall.cancel();
             inFlightCall = null;
         }
-        if (inkCanvasView != null) {
+        if (inkCanvasView != null && inkCanvasView.isStreamActive()) {
             inkCanvasView.finishLiveStream();
         }
     }
@@ -1579,17 +1681,20 @@ public class OverlayService extends Service {
 
         @Override
         public void onPenDown() {
+            svc.cancelDebouncedLocalSave();
             if (svc.voiceRecorder.isRecording()) {
                 return;
             }
-            svc.cancelPendingPipeline();
+            if (svc.idleTimerRunnable != null || svc.inFlightCall != null
+                    || (svc.inkCanvasView != null && svc.inkCanvasView.isStreamActive())) {
+                svc.cancelPendingPipeline();
+            }
             svc.setStatus("Writing…");
         }
 
         @Override
         public void onPenUp(int strokeCountSinceCheck, float pathLenSinceCheck, Rect strokeBounds) {
-            svc.saveCurrentPageLocally();
-            svc.refreshSurfaceContextPill();
+            svc.scheduleDebouncedLocalSave(1200L);
             if (svc.voiceRecorder.isRecording()) {
                 return;
             }

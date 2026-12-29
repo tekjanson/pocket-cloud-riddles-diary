@@ -184,6 +184,52 @@ body {
   font-size: 0.85rem;
 }
 
+@keyframes rdPageTurnNext {
+  0% {
+    opacity: 0.72;
+    transform: perspective(1200px) rotateY(-6deg) translate3d(10px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1200px) rotateY(0deg) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rdPageTurnPrev {
+  0% {
+    opacity: 0.72;
+    transform: perspective(1200px) rotateY(6deg) translate3d(-10px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1200px) rotateY(0deg) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rdInkDry {
+  0% {
+    opacity: 0.22;
+    filter: blur(0.6px);
+    color: #3b82f6;
+  }
+  100% {
+    opacity: 1;
+    filter: blur(0);
+    color: var(--diary-reply-ink);
+  }
+}
+
+@keyframes rdWhisperHold {
+  0%, 100% {
+    opacity: 0.55;
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
 .parchment-sheet {
   position: relative;
   border-radius: 12px;
@@ -192,6 +238,15 @@ body {
   color: var(--parchment-ink);
   box-shadow: inset 0 0 36px rgba(132, 88, 28, 0.35), 0 8px 24px rgba(0, 0, 0, 0.4);
   overflow: hidden;
+  transition: background var(--pc-dur-slow, 360ms) var(--pc-ease-move, ease), border-color var(--pc-dur-base, 240ms) ease;
+}
+
+.parchment-sheet.rd-turn-next {
+  animation: rdPageTurnNext var(--pc-dur-slow, 360ms) var(--pc-ease-enter, ease-out) both;
+}
+
+.parchment-sheet.rd-turn-prev {
+  animation: rdPageTurnPrev var(--pc-dur-slow, 360ms) var(--pc-ease-enter, ease-out) both;
 }
 
 .parchment-sheet.theme-parchment {
@@ -228,9 +283,11 @@ body {
   font-style: italic;
   font-size: 0.82rem;
   color: #6b4524;
+  animation: rdWhisperHold 2.2s ease-in-out infinite;
 }
 
 .canvas-wrap {
+  position: relative;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid rgba(132, 88, 36, 0.35);
@@ -243,6 +300,17 @@ body {
   height: auto;
   cursor: crosshair;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.live-ink-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  display: block;
 }
 
 .diary-conversation {
@@ -279,6 +347,11 @@ body {
   line-height: 1.5;
 }
 
+.ink-token {
+  display: inline;
+  animation: rdInkDry var(--pc-dur-slow, 360ms) var(--pc-ease-enter, ease-out) both;
+}
+
 .parchment-muted {
   font-family: Georgia, serif;
   font-style: italic;
@@ -303,6 +376,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
+  transform-origin: center;
+  animation: pcStampIn var(--pc-dur-slow, 360ms) var(--pc-ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1)) both;
 }
 
 .wax-seal-card strong {
@@ -314,6 +389,11 @@ body {
   background: #7c1d1d;
   border: 1px solid #4e1010;
   color: #fdf6e4;
+  box-shadow: 0 4px 12px rgba(124, 29, 29, 0.35);
+}
+
+.wax-seal-btn:hover {
+  box-shadow: 0 6px 18px rgba(124, 29, 29, 0.5);
 }
 
 .quick-note-row {
@@ -327,6 +407,7 @@ body {
 }
 
 .tab-bar {
+  position: relative;
   display: flex;
   gap: 0.45rem;
   margin-bottom: 0.85rem;
@@ -334,9 +415,20 @@ body {
   padding-bottom: 0.65rem;
 }
 
-.tab-btn.active {
+.tab-glider {
+  border-radius: var(--pc-radius-sm, 10px);
   background: rgba(212, 166, 86, 0.22);
-  border-color: rgba(212, 166, 86, 0.6);
+  border: 1px solid rgba(212, 166, 86, 0.6);
+}
+
+.tab-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.tab-btn.active {
+  background: transparent;
+  border-color: transparent;
   color: #f3d28f;
 }
 
@@ -408,4 +500,47 @@ body {
 .pc-btn.primary {
   background: rgba(212, 166, 86, 0.24);
   border-color: rgba(212, 166, 86, 0.6);
+}
+
+.parchment-svg-box {
+  margin-top: 0.45rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 6px;
+  background: rgba(132, 88, 36, 0.08);
+  border: 1px dashed rgba(132, 88, 36, 0.32);
+}
+
+.parchment-svg {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  height: auto;
+}
+
+.print-block {
+  margin-top: 0.45rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: rgba(248, 243, 228, 0.72);
+  border: 1px solid rgba(132, 88, 36, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.print-block-title {
+  font-weight: 600;
+  color: #3a2510;
+}
+
+.print-block-img {
+  width: 100%;
+  max-height: 360px;
+  height: auto;
+  border-radius: 6px;
+}
+
+.print-block-caption {
+  font-size: 0.78rem;
+  opacity: 0.85;
 }

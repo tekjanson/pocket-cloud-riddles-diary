@@ -26,6 +26,19 @@ const PKG_VERSION = (() => {
   }
 })();
 
+function findLatestApkPath() {
+  const candidates = [
+    path.resolve(__dirname, "../../android-riddles-diary/build/RiddlesDiary.apk"),
+    path.join(os.homedir(), ".cluster", "data", "riddles-diary", "RiddlesDiary.apk"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return "";
+}
+
 function servePngFile(filePath, req, res) {
   if (!filePath || !fs.existsSync(filePath)) {
     return appKit.sendJson(res, 404, { ok: false, error: "Capture image not found" }, { req });
@@ -69,6 +82,12 @@ function createRiddlesDiaryApp(opts = {}) {
   const clusterAgentUrl = opts.clusterAgentUrl || process.env.CLUSTER_AGENT_URL || "http://127.0.0.1:8080";
   const workspace = opts.workspace || process.env.POCKET_CLOUD_AGY_WORKSPACE || "android-server-cluster-setup";
   const cadStudioUrl = opts.cadStudioUrl || process.env.CAD_STUDIO_URL || "http://127.0.0.1:3500/cad-studio";
+  const kgUrl =
+    opts.kgUrl !== undefined
+      ? opts.kgUrl
+      : process.env.KNOWLEDGE_GRAPH_URL !== undefined
+        ? process.env.KNOWLEDGE_GRAPH_URL
+        : `${String(clusterAgentUrl).replace(/\/+$/, "")}/knowledge-graph`;
 
   const store = opts.store || createStore({ dataDir: opts.dataDir || null });
   const pipeline =
@@ -78,6 +97,7 @@ function createRiddlesDiaryApp(opts = {}) {
       agyHost,
       workspace,
       cadStudioUrl,
+      kgUrl: kgUrl === "none" ? "" : kgUrl,
       store,
       fetchFn: opts.fetchFn || null,
       enableWarmWorker: opts.enableWarmWorker,
@@ -132,6 +152,7 @@ function createRiddlesDiaryApp(opts = {}) {
     agyHost,
     workspace,
     cadStudioUrl,
+    reconcileIntervalMs: opts.reconcileIntervalMs !== undefined ? opts.reconcileIntervalMs : 30000,
     fetchFn: opts.fetchFn || null,
     broadcastSse,
   });
@@ -223,6 +244,7 @@ function createRiddlesDiaryApp(opts = {}) {
     }
 
     let actedWorkload = null;
+    let approvalError = "";
     if (result.approvalAction) {
       try {
         if (result.approvalAction.decision === "approve") {
@@ -231,7 +253,12 @@ function createRiddlesDiaryApp(opts = {}) {
         } else if (result.approvalAction.decision === "dismiss") {
           actedWorkload = workloadRunner.dismissWorkload(result.approvalAction.workloadId);
         }
-      } catch {}
+      } catch (err) {
+        approvalError = err && err.message ? err.message : String(err);
+        if (err && typeof console !== "undefined") {
+          console.warn(`[riddles-diary] workload ${result.approvalAction.decision} failed: ${approvalError}`);
+        }
+      }
     }
 
     const snapshot = store.getSnapshot(turn.id);
@@ -247,7 +274,7 @@ function createRiddlesDiaryApp(opts = {}) {
       });
     }
 
-    return { turn, snapshot, proposedWorkload, actedWorkload };
+    return { turn, snapshot, proposedWorkload, actedWorkload, ...(approvalError ? { approvalError } : {}) };
   }
 
   const handleStatic = appKit.createStaticHandler({
@@ -329,6 +356,45 @@ function createRiddlesDiaryApp(opts = {}) {
 
       if (p === "/api/config" && req.method === "GET") {
         return appKit.sendJson(res, 200, { ok: true, config: store.getConfig() }, { req });
+      }
+
+      if (p === "/api/apk/latest" && (req.method === "GET" || req.method === "HEAD")) {
+        const apkPath = findLatestApkPath();
+        if (!apkPath) {
+          return appKit.sendJson(res, 404, { ok: false, available: false, error: "APK not built yet" }, { req });
+        }
+        const st = fs.statSync(apkPath);
+        return appKit.sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            available: true,
+            filename: "RiddlesDiary.apk",
+            sizeBytes: st.size,
+            updatedAt: new Date(st.mtimeMs).toISOString(),
+            downloadPath: "./download/RiddlesDiary.apk",
+          },
+          { req }
+        );
+      }
+
+      if (p === "/download/RiddlesDiary.apk" && (req.method === "GET" || req.method === "HEAD")) {
+        const apkPath = findLatestApkPath();
+        if (!apkPath) {
+          return appKit.sendJson(res, 404, { ok: false, error: "RiddlesDiary.apk not found" }, { req });
+        }
+        const st = fs.statSync(apkPath);
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.android.package-archive",
+          "Content-Length": String(st.size),
+          "Content-Disposition": 'attachment; filename="RiddlesDiary.apk"',
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        if (req.method === "HEAD") return res.end();
+        fs.createReadStream(apkPath).pipe(res);
+        return;
       }
 
       if (p === "/api/config" && req.method === "PUT") {
@@ -851,11 +917,15 @@ function createRiddlesDiaryApp(opts = {}) {
     if (typeof pipeline.prewarmNotebook === "function") {
       pipeline.prewarmNotebook("diary-main").catch(() => {});
     }
+    if (typeof workloadRunner.reconcile === "function") {
+      workloadRunner.reconcile().catch(() => {});
+    }
     const addr = server.address();
     return { port: addr ? addr.port : port, basePath };
   }
 
   async function stop() {
+    if (workloadRunner && typeof workloadRunner.close === "function") workloadRunner.close();
     for (const res of sseClients) {
       try {
         res.end();

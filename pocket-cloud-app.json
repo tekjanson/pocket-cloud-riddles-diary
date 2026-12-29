@@ -1,7 +1,7 @@
 {
   "name": "riddles-diary",
   "displayName": "Riddles Diary",
-  "version": "1.0.0",
+  "version": "1.0.15",
   "description": "Universal e-ink stylus overlay & two-stage Paper AI pipeline",
   "port": 4300,
   "basePath": "/riddles-diary",
@@ -11,6 +11,7 @@
   "sharedLibs": [
     "event-bus",
     "app-kit",
-    "ui-kit"
+    "ui-kit",
+    "agent-harness"
   ]
 }

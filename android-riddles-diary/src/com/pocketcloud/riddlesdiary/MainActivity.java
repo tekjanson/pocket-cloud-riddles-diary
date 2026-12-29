@@ -166,7 +166,7 @@ public class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {
-            return "1.4.0";
+            return "1.7.0";
         }
     }
 
@@ -176,13 +176,16 @@ public class MainActivity extends Activity {
         boolean micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         boolean remoteOk = config != null && config.remoteToken != null && !config.remoteToken.isEmpty();
         boolean svcOk = OverlayService.isRunning();
+        BooxEpdHelper epd = new BooxEpdHelper();
+        epd.init(this);
         statusView.setText(
                 "App Version: v" + getAppVersionName() + "\n" +
                 "Overlay Permission: " + (overlayOk ? "OK" : "MISSING") + "\n" +
                 "Accessibility Capture: " + (accOk ? "ACTIVE" : "OFF") + "\n" +
                 "Microphone Permission: " + (micOk ? "OK" : "MISSING") + "\n" +
                 "Remote Auth: " + (remoteOk ? "OK" : "LAN-only") + "\n" +
-                "Overlay Service: " + (svcOk ? "RUNNING" : "STARTING")
+                "Overlay Service: " + (svcOk ? "RUNNING" : "STARTING") + "\n" +
+                "Pen Pipeline: " + epd.getDiagnosticsSummary()
         );
     }
 
